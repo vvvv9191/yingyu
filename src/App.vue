@@ -1,0 +1,759 @@
+<script setup>
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  ArrowDown,
+  ArrowUp,
+  Calendar,
+  CaretRight,
+  Check,
+  Clock,
+  Close,
+  Delete,
+  Document,
+  DocumentCopy,
+  EditPen,
+  InfoFilled,
+  MagicStick,
+  Picture,
+  Refresh,
+  Search,
+  StarFilled,
+  TrendCharts,
+  UploadFilled,
+  User,
+  View,
+  WarningFilled,
+  ZoomIn,
+} from '@element-plus/icons-vue'
+
+const activeView = ref('translation')
+const fileInput = ref(null)
+const promptFileInput = ref(null)
+const previewVisible = ref(false)
+const previewUrl = ref('')
+const isRecognizing = ref(false)
+const isPromptRecognizing = ref(false)
+const isGrading = ref(false)
+const isRecordsLoading = ref(false)
+const openExplanations = ref(new Set())
+const loadedRecordId = ref(null)
+
+const drafts = reactive({
+  translation: {
+    inputMode: 'upload',
+    text: '',
+    recognizedText: '',
+    prompt: '',
+    promptImagePreview: '',
+    promptImageData: '',
+    promptImageName: '',
+    imagePreview: '',
+    imageData: '',
+    imageName: '',
+  },
+  essay: {
+    inputMode: 'upload',
+    text: '',
+    recognizedText: '',
+    prompt: '',
+    promptImagePreview: '',
+    promptImageData: '',
+    promptImageName: '',
+    imagePreview: '',
+    imageData: '',
+    imageName: '',
+    mode: 'basic',
+  },
+})
+
+const results = reactive({
+  translation: null,
+  essay: null,
+})
+
+const recordItems = ref([])
+const recordTotal = ref(0)
+const recordPage = ref(1)
+const recordPageSize = ref(10)
+const recordKeyword = ref('')
+const recordTypeFilter = ref('all')
+const recordDateFilter = ref('all')
+const recordStats = ref({ total: 0, translation: 0, essay: 0, average: 0 })
+
+const activeKind = computed(() => (activeView.value === 'essay' ? 'essay' : 'translation'))
+const activeDraft = computed(() => drafts[activeKind.value])
+const activeResult = computed(() => results[activeKind.value])
+const isEssay = computed(() => activeKind.value === 'essay')
+const pageTitle = computed(() => (isEssay.value ? '作文批改' : '翻译批改'))
+const pageDescription = computed(() => (
+  isEssay.value
+    ? '逐段对照 · 基础纠错与进阶润色 · 评分反馈'
+    : '逐句对照 · 尽量保留原句 · 精细修改与评分反馈'
+))
+const scoreLabel = computed(() => (isEssay.value ? '作文评分' : '翻译评分'))
+const recordPages = computed(() => Math.max(1, Math.ceil(recordTotal.value / recordPageSize.value)))
+
+function setView(view) {
+  activeView.value = view
+  if (view === 'records') loadRecords()
+}
+
+function switchInputMode(mode) {
+  const draft = activeDraft.value
+  draft.inputMode = mode
+  if (mode === 'text' && !draft.imageData) draft.recognizedText = ''
+}
+
+function triggerFile() {
+  fileInput.value?.click()
+}
+
+function triggerPromptFile() {
+  promptFileInput.value?.click()
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
+}
+
+async function handleFileChange(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) {
+    ElMessage.warning('请选择 JPG、PNG 或 WEBP 图片。')
+    return
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    ElMessage.warning('图片建议不超过 12MB，请先压缩后上传。')
+    return
+  }
+  try {
+    const dataUrl = await readFileAsDataUrl(file)
+    activeDraft.value.imageData = dataUrl
+    activeDraft.value.imagePreview = dataUrl
+    activeDraft.value.imageName = file.name
+    activeDraft.value.text = ''
+    activeDraft.value.recognizedText = ''
+    previewUrl.value = dataUrl
+    ElMessage.success('图片已加载，可以识别手写内容。')
+  } catch {
+    ElMessage.error('图片读取失败，请重试。')
+  }
+}
+
+async function handlePromptFileChange(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) {
+    ElMessage.warning('请选择 JPG、PNG 或 WEBP 图片。')
+    return
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    ElMessage.warning('图片建议不超过 12MB，请先压缩后上传。')
+    return
+  }
+  try {
+    const dataUrl = await readFileAsDataUrl(file)
+    activeDraft.value.promptImageData = dataUrl
+    activeDraft.value.promptImagePreview = dataUrl
+    activeDraft.value.promptImageName = file.name
+    previewUrl.value = dataUrl
+    ElMessage.success('题目照片已加载，可识别为可编辑文字。')
+  } catch {
+    ElMessage.error('题目照片读取失败，请重试。')
+  }
+}
+
+function clearImage() {
+  activeDraft.value.imageData = ''
+  activeDraft.value.imagePreview = ''
+  activeDraft.value.imageName = ''
+  previewUrl.value = ''
+}
+
+function clearPromptImage() {
+  activeDraft.value.promptImageData = ''
+  activeDraft.value.promptImagePreview = ''
+  activeDraft.value.promptImageName = ''
+  previewUrl.value = ''
+}
+
+async function recognizeImage() {
+  const draft = activeDraft.value
+  if (!draft.imageData) {
+    ElMessage.info('请先上传一张图片。')
+    return ''
+  }
+  isRecognizing.value = true
+  try {
+    const response = await fetch('/api/ocr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageData: draft.imageData, type: activeKind.value }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '识别失败')
+    draft.text = payload.text || ''
+    draft.recognizedText = draft.text
+    if (!draft.text) throw new Error('没有识别出可编辑的英文文字')
+    ElMessage.success('识别完成，请检查并编辑识别结果。')
+    return draft.text
+  } catch (error) {
+    ElMessage.error(error.message || '识别失败，请稍后重试。')
+    return ''
+  } finally {
+    isRecognizing.value = false
+  }
+}
+
+async function recognizePromptImage() {
+  const draft = activeDraft.value
+  if (!draft.promptImageData) {
+    ElMessage.info('请先上传题目或写作要求照片。')
+    return ''
+  }
+  isPromptRecognizing.value = true
+  try {
+    const response = await fetch('/api/ocr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageData: draft.promptImageData, type: activeKind.value, purpose: 'prompt' }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '题目识别失败')
+    draft.prompt = payload.text || ''
+    if (!draft.prompt) throw new Error('没有识别出题目或写作要求')
+    ElMessage.success('题目/写作要求识别完成，请检查后再批改。')
+    return draft.prompt
+  } catch (error) {
+    ElMessage.error(error.message || '题目识别失败，请稍后重试。')
+    return ''
+  } finally {
+    isPromptRecognizing.value = false
+  }
+}
+
+async function beginGrading() {
+  const draft = activeDraft.value
+  if (!draft.text.trim() && draft.imageData) await recognizeImage()
+  if (!draft.prompt.trim() && draft.promptImageData) await recognizePromptImage()
+  if (!draft.text.trim()) {
+    ElMessage.warning('请先输入文字，或上传图片并完成识别。')
+    return
+  }
+  isGrading.value = true
+  openExplanations.value = new Set()
+  try {
+    const response = await fetch('/api/grade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: activeKind.value,
+        text: draft.text.trim(),
+        recognizedText: draft.recognizedText.trim() || draft.text.trim(),
+        prompt: draft.prompt.trim(),
+        mode: isEssay.value ? draft.mode : '',
+        title: buildTitle(draft),
+      }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '批改失败')
+    results[activeKind.value] = payload.result
+    loadedRecordId.value = payload.record?.id || null
+    ElMessage.success('批改完成，已自动保存到学习记录。')
+    await nextTick()
+    document.querySelector('.result-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  } catch (error) {
+    ElMessage.error(error.message || '批改失败，请稍后重试。')
+  } finally {
+    isGrading.value = false
+  }
+}
+
+function buildTitle(draft) {
+  const prompt = draft.prompt.trim()
+  if (prompt) return prompt.split(/\r?\n/)[0].slice(0, 36)
+  const firstLine = draft.text.trim().split(/\r?\n/)[0]
+  return firstLine.slice(0, 36) || (isEssay.value ? '作文练习' : '翻译练习')
+}
+
+function changeEssayMode(mode) {
+  if (activeDraft.value.mode === mode) return
+  activeDraft.value.mode = mode
+  if (results.essay) {
+    results.essay = null
+    ElMessage.info('批改模式已切换，请点击“开始批改”生成新的结果。')
+  }
+}
+
+function toggleExplanation(id) {
+  const next = new Set(openExplanations.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  openExplanations.value = next
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;')
+}
+
+function tokenize(text) {
+  return String(text ?? '').match(/\s+|[A-Za-z0-9_’'-]+|[^A-Za-z0-9\s]/g) || []
+}
+
+function diffTokens(original, corrected) {
+  const a = tokenize(original)
+  const b = tokenize(corrected)
+  const table = Array.from({ length: a.length + 1 }, () => Array(b.length + 1).fill(0))
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      table[i][j] = a[i] === b[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1])
+    }
+  }
+  const operations = []
+  let i = 0
+  let j = 0
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      operations.push({ type: 'equal', value: a[i] })
+      i += 1
+      j += 1
+    } else if (table[i + 1][j] >= table[i][j + 1]) {
+      operations.push({ type: 'delete', value: a[i] })
+      i += 1
+    } else {
+      operations.push({ type: 'insert', value: b[j] })
+      j += 1
+    }
+  }
+  while (i < a.length) operations.push({ type: 'delete', value: a[i++] })
+  while (j < b.length) operations.push({ type: 'insert', value: b[j++] })
+  return operations
+}
+
+function diffHtml(original, corrected, side) {
+  if (original === corrected) return escapeHtml(original)
+  return diffTokens(original, corrected).map((operation) => {
+    const shouldMark = side === 'original' ? operation.type === 'delete' : operation.type === 'insert'
+    if (side === 'original' && operation.type === 'insert') return ''
+    if (side === 'corrected' && operation.type === 'delete') return ''
+    const value = escapeHtml(operation.value)
+    return shouldMark
+      ? `<mark class="${side === 'original' ? 'diff-old' : 'diff-new'}">${value}</mark>`
+      : value
+  }).join('')
+}
+
+function formatDate(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    hour12: false,
+  }).format(date).replace(/\//g, '-')
+}
+
+function typeLabel(type) {
+  return type === 'essay' ? '作文' : '翻译'
+}
+
+function modeLabel(record) {
+  if (record.type !== 'essay') return '—'
+  return record.mode === 'advanced' ? '进阶润色' : '基础纠错'
+}
+
+function dateQuery() {
+  if (recordDateFilter.value === 'all') return {}
+  const days = Number(recordDateFilter.value)
+  const from = new Date(Date.now() - days * 86_400_000)
+  return { from: from.toISOString(), to: new Date().toISOString() }
+}
+
+async function loadRecords() {
+  isRecordsLoading.value = true
+  try {
+    const params = new URLSearchParams({
+      page: String(recordPage.value),
+      pageSize: String(recordPageSize.value),
+    })
+    if (recordTypeFilter.value !== 'all') params.set('type', recordTypeFilter.value)
+    if (recordKeyword.value.trim()) params.set('keyword', recordKeyword.value.trim())
+    const dates = dateQuery()
+    if (dates.from) params.set('from', dates.from)
+    if (dates.to) params.set('to', dates.to)
+    const response = await fetch(`/api/records?${params.toString()}`)
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '记录加载失败')
+    recordItems.value = payload.items || []
+    recordTotal.value = payload.total || 0
+    recordStats.value = payload.stats || recordStats.value
+  } catch (error) {
+    ElMessage.error(error.message || '学习记录加载失败')
+  } finally {
+    isRecordsLoading.value = false
+  }
+}
+
+function searchRecords() {
+  recordPage.value = 1
+  loadRecords()
+}
+
+function changeRecordFilter() {
+  recordPage.value = 1
+  loadRecords()
+}
+
+function goPage(page) {
+  if (page < 1 || page > recordPages.value) return
+  recordPage.value = page
+  loadRecords()
+}
+
+function applyRecord(record) {
+  const kind = record.type === 'essay' ? 'essay' : 'translation'
+  const draft = drafts[kind]
+  draft.inputMode = 'text'
+  draft.text = record.originalText || ''
+  draft.recognizedText = record.recognizedText || record.originalText || ''
+  draft.prompt = record.prompt || ''
+  draft.promptImagePreview = ''
+  draft.promptImageData = ''
+  draft.promptImageName = ''
+  draft.imagePreview = ''
+  draft.imageData = ''
+  draft.imageName = ''
+  if (kind === 'essay') draft.mode = record.mode || 'basic'
+  results[kind] = record.result
+  loadedRecordId.value = record.id
+  activeView.value = kind
+  openExplanations.value = new Set()
+  ElMessage.success('已恢复这次批改的完整内容。')
+}
+
+async function deleteRecord(record) {
+  try {
+    await ElMessageBox.confirm('删除后无法恢复，确定删除这条学习记录吗？', '删除记录', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+    const response = await fetch(`/api/records/${record.id}`, { method: 'DELETE' })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '删除失败')
+    ElMessage.success('记录已删除。')
+    if (recordItems.value.length === 1 && recordPage.value > 1) recordPage.value -= 1
+    await loadRecords()
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error.message || '删除失败')
+  }
+}
+
+async function clearHistory() {
+  if (!recordStats.value.total) {
+    ElMessage.info('目前还没有可清空的记录。')
+    return
+  }
+  try {
+    await ElMessageBox.confirm('将清空全部学习记录，且无法恢复。确定继续吗？', '清空记录', {
+      type: 'warning',
+      confirmButtonText: '全部清空',
+      cancelButtonText: '取消',
+    })
+    const response = await fetch('/api/records', { method: 'DELETE' })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '清空失败')
+    recordPage.value = 1
+    await loadRecords()
+    ElMessage.success('学习记录已清空。')
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error.message || '清空失败')
+  }
+}
+
+function openImagePreview() {
+  previewUrl.value = activeDraft.value.imagePreview
+  previewVisible.value = true
+}
+
+watch([recordTypeFilter, recordDateFilter], changeRecordFilter)
+onMounted(() => {
+  loadRecords()
+})
+</script>
+
+<template>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand" @click="setView('translation')">
+        <div class="brand-mark"><el-icon><StarFilled /></el-icon></div>
+        <span>智能批改助手</span>
+      </div>
+      <nav class="main-nav" aria-label="主导航">
+        <button :class="['nav-item', { active: activeView === 'translation' }]" @click="setView('translation')">
+          <el-icon><DocumentCopy /></el-icon><span>翻译</span>
+        </button>
+        <button :class="['nav-item', { active: activeView === 'essay' }]" @click="setView('essay')">
+          <el-icon><EditPen /></el-icon><span>作文</span>
+        </button>
+      </nav>
+      <div class="top-actions">
+        <button :class="['history-link', { active: activeView === 'records' }]" @click="setView('records')">学习记录</button>
+        <button class="avatar-button" aria-label="用户入口"><el-icon><User /></el-icon></button>
+      </div>
+    </header>
+
+    <main class="page-wrap">
+      <template v-if="activeView !== 'records'">
+        <section class="page-hero">
+          <div class="hero-heading">
+            <div class="hero-icon"><el-icon><component :is="isEssay ? EditPen : Document" /></el-icon></div>
+            <div>
+              <h1>{{ pageTitle }}</h1>
+              <p>{{ pageDescription }}</p>
+            </div>
+          </div>
+          <div v-if="activeResult" class="score-card">
+            <span>{{ scoreLabel }}</span>
+            <strong>{{ activeResult.score }}</strong>
+            <em>/ 15</em>
+          </div>
+        </section>
+
+        <div class="workspace-grid">
+          <aside class="input-panel panel-card">
+            <div class="section-heading"><span class="heading-accent"></span><h2>输入内容</h2></div>
+
+            <div class="source-switch">
+              <button :class="{ selected: activeDraft.inputMode === 'upload' }" @click="switchInputMode('upload')">
+                <el-icon><UploadFilled /></el-icon>上传图片（支持手写）
+              </button>
+              <button :class="{ selected: activeDraft.inputMode === 'text' }" @click="switchInputMode('text')">
+                <el-icon><EditPen /></el-icon>直接输入文字
+              </button>
+            </div>
+
+            <input ref="fileInput" class="hidden-input" type="file" accept="image/*" @change="handleFileChange" />
+            <input ref="promptFileInput" class="hidden-input" type="file" accept="image/*" @change="handlePromptFileChange" />
+            <div v-if="activeDraft.inputMode === 'upload'" class="upload-area">
+              <div v-if="!activeDraft.imagePreview" class="upload-empty" @click="triggerFile">
+                <el-icon><UploadFilled /></el-icon>
+                <strong>点击上传英文照片</strong>
+                <span>支持手写 · JPG / PNG / WEBP</span>
+              </div>
+              <div v-else class="image-preview-wrap">
+                <img :src="activeDraft.imagePreview" alt="待识别的英文图片" />
+                <div class="image-overlay">
+                  <button @click="openImagePreview"><el-icon><ZoomIn /></el-icon>放大</button>
+                  <button @click="triggerFile"><el-icon><Refresh /></el-icon>重新上传</button>
+                </div>
+                <div class="image-file-name">{{ activeDraft.imageName }}</div>
+              </div>
+              <div v-if="activeDraft.imagePreview" class="recognize-row">
+                <button class="outline-action" :disabled="isRecognizing" @click="recognizeImage">
+                  <el-icon><MagicStick /></el-icon>{{ isRecognizing ? '识别中…' : '识别图片文字' }}
+                </button>
+                <button class="text-action" @click="clearImage"><el-icon><Close /></el-icon>移除</button>
+              </div>
+            </div>
+
+            <div class="field-heading">
+              <div><span class="heading-accent small"></span><h3>识别结果</h3><span class="muted">（可编辑）</span></div>
+              <el-icon v-if="activeDraft.imagePreview" class="field-hint" title="识别后可手动修正"><InfoFilled /></el-icon>
+            </div>
+            <el-input
+              v-model="activeDraft.text"
+              class="editor-input"
+              type="textarea"
+              :rows="isEssay ? 8 : 7"
+              resize="none"
+              :placeholder="isEssay ? '请上传图片识别，或在这里粘贴作文内容…' : '请上传翻译照片识别，或在这里输入英文译文…'"
+            />
+
+            <div class="prompt-field">
+              <div class="prompt-label">
+                <span>{{ isEssay ? '作文题目 / 写作要求' : '中文翻译原题（可选）' }}</span>
+                <div class="prompt-label-tools">
+                  <span class="optional">{{ isEssay ? '有助于精准评分' : '辅助判断译文准确性' }}</span>
+                  <button class="prompt-upload-button" :disabled="isPromptRecognizing" @click="triggerPromptFile">
+                    <el-icon><Picture /></el-icon>上传照片
+                  </button>
+                </div>
+              </div>
+              <div v-if="activeDraft.promptImagePreview" class="prompt-image-row">
+                <button class="prompt-thumb" type="button" title="预览题目照片" @click="previewUrl = activeDraft.promptImagePreview; previewVisible = true">
+                  <img :src="activeDraft.promptImagePreview" alt="题目或写作要求照片" />
+                  <span><el-icon><ZoomIn /></el-icon>预览</span>
+                </button>
+                <div class="prompt-file-meta">
+                  <strong>{{ activeDraft.promptImageName }}</strong>
+                  <span>可识别为可编辑文字</span>
+                </div>
+                <button class="prompt-recognize" type="button" :disabled="isPromptRecognizing" @click="recognizePromptImage">
+                  <el-icon><MagicStick /></el-icon>{{ isPromptRecognizing ? '识别中…' : '识别文字' }}
+                </button>
+                <button class="prompt-remove" type="button" aria-label="移除题目照片" @click="clearPromptImage"><el-icon><Close /></el-icon></button>
+              </div>
+              <el-input
+                v-model="activeDraft.prompt"
+                type="textarea"
+                :rows="isEssay ? 3 : 2"
+                resize="none"
+                :placeholder="isEssay ? '例如：Write an essay on the importance of…' : '填写中文原题，AI 会据此判断译文是否准确…'"
+              />
+            </div>
+
+            <button class="primary-action" :disabled="isGrading || isRecognizing || isPromptRecognizing" @click="beginGrading">
+              <span class="action-icon"><CaretRight /></span>{{ isGrading ? 'AI 批改中…' : '开始批改' }}
+            </button>
+            <p class="privacy-note"><el-icon><Check /></el-icon>内容仅用于本次批改，并自动保存到学习记录</p>
+          </aside>
+
+          <section class="result-panel panel-card">
+            <div class="result-heading">
+              <div class="section-heading"><span class="heading-accent"></span><h2>批改结果</h2><span class="heading-sub">（{{ isEssay ? '逐段对照' : '逐句对照' }}）</span></div>
+              <div v-if="isEssay" class="mode-switch-wrap">
+                <span>批改模式</span>
+                <div class="mode-switch">
+                  <button :class="{ selected: activeDraft.mode === 'basic' }" @click="changeEssayMode('basic')"><i></i>基础纠错</button>
+                  <button :class="{ selected: activeDraft.mode === 'advanced' }" @click="changeEssayMode('advanced')"><i></i>进阶润色</button>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="isGrading" class="loading-state">
+              <div class="loading-orbit"><el-icon><MagicStick /></el-icon></div>
+              <h3>AI 正在逐{{ isEssay ? '段' : '句' }}分析…</h3>
+              <p>正在识别修改位置、生成中文说明并评估六级参考分</p>
+              <el-skeleton :rows="4" animated />
+            </div>
+
+            <div v-else-if="!activeResult" class="empty-result">
+              <div class="empty-art"><MagicStick /></div>
+              <h3>等待你的第一份批改</h3>
+              <p>上传英文照片或直接输入内容，AI 会按六级标准给出逐句修改和评分。</p>
+              <div class="empty-tip"><el-icon><InfoFilled /></el-icon><span>原文改动会标红，修改后内容会标绿；点击每条说明可查看原因。</span></div>
+            </div>
+
+            <div v-else class="result-content">
+              <div v-if="activeResult.limitation" class="limitation-note"><el-icon><WarningFilled /></el-icon>{{ activeResult.limitation }}</div>
+              <article v-for="item in activeResult.items" :key="item.id" class="comparison-card">
+                <div class="item-label">{{ item.label }}</div>
+                <div class="comparison-body">
+                  <div class="comparison-row">
+                    <span class="row-label">原文：</span>
+                    <span class="comparison-text" v-html="diffHtml(item.original, item.corrected, 'original')"></span>
+                  </div>
+                  <div class="comparison-row revised">
+                    <span class="row-label">修改后：</span>
+                    <span class="comparison-text" v-html="diffHtml(item.original, item.corrected, 'corrected')"></span>
+                  </div>
+                  <button class="explanation-toggle" @click="toggleExplanation(item.id)">
+                    <span class="toggle-caret" :class="{ open: openExplanations.has(item.id) }"><CaretRight /></span>
+                    <strong>修改说明</strong>
+                    <span class="explanation-summary">{{ item.explanation }}</span>
+                    <el-icon class="toggle-arrow"><ArrowUp v-if="openExplanations.has(item.id)" /><ArrowDown v-else /></el-icon>
+                  </button>
+                  <div v-if="openExplanations.has(item.id)" class="explanation-detail">
+                    <p>{{ item.explanation }}</p>
+                    <ul v-if="item.changes?.length">
+                      <li v-for="(change, index) in item.changes" :key="`${item.id}-change-${index}`">
+                        <span v-if="change.from" class="change-old">{{ change.from }}</span>
+                        <span v-if="change.from && change.to" class="change-arrow">→</span>
+                        <span v-if="change.to" class="change-new">{{ change.to }}</span>
+                        <span v-if="change.reason" class="change-reason">{{ change.reason }}</span>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </article>
+
+              <div v-if="!activeResult.items?.length" class="no-items-note">AI 未返回可分块内容，请尝试补充原题或重新批改。</div>
+
+              <section class="overview-card">
+                <div class="overview-title"><el-icon><TrendCharts /></el-icon><strong>整体评价</strong></div>
+                <div class="overview-content">
+                  <p class="overall-text">{{ activeResult.overall }}</p>
+                  <div class="overview-columns">
+                    <div v-if="activeResult.strengths?.length" class="overview-list"><strong>优点</strong><ul><li v-for="item in activeResult.strengths" :key="`s-${item}`">{{ item }}</li></ul></div>
+                    <div v-if="activeResult.suggestions?.length" class="overview-list"><strong>建议</strong><ul><li v-for="item in activeResult.suggestions" :key="`r-${item}`">{{ item }}</li></ul></div>
+                  </div>
+                  <div class="ai-score-note"><el-icon><InfoFilled /></el-icon>以上为 AI 参考评分，不代表官方考试成绩。</div>
+                </div>
+              </section>
+            </div>
+          </section>
+        </div>
+      </template>
+
+      <template v-else>
+        <section class="page-hero records-hero">
+          <div class="hero-heading">
+            <div class="hero-icon"><el-icon><Clock /></el-icon></div>
+            <div><h1>学习记录</h1><p>保存你的批改历史，随时查看、复习与总结</p></div>
+          </div>
+        </section>
+
+        <div class="records-layout">
+          <aside class="stats-panel panel-card">
+            <div class="section-heading"><span class="heading-accent"></span><h2>我的学习数据</h2></div>
+            <div class="stat-grid">
+              <div class="stat-card"><span class="stat-icon"><Document /></span><strong>{{ recordStats.total }}</strong><small>总记录</small></div>
+              <div class="stat-card"><span class="stat-icon"><DocumentCopy /></span><strong>{{ recordStats.translation }}</strong><small>翻译</small></div>
+              <div class="stat-card"><span class="stat-icon"><EditPen /></span><strong>{{ recordStats.essay }}</strong><small>作文</small></div>
+            </div>
+            <div class="average-score"><span>平均参考分</span><strong>{{ Number(recordStats.average || 0).toFixed(1) }}<em> / 15</em></strong></div>
+            <div class="filter-divider"></div>
+            <div class="section-heading filter-heading"><span class="heading-accent"></span><h2>筛选条件</h2></div>
+            <div class="filter-group"><label>类型</label><div class="filter-pills"><button :class="{ active: recordTypeFilter === 'all' }" @click="recordTypeFilter = 'all'">全部</button><button :class="{ active: recordTypeFilter === 'translation' }" @click="recordTypeFilter = 'translation'">翻译</button><button :class="{ active: recordTypeFilter === 'essay' }" @click="recordTypeFilter = 'essay'">作文</button></div></div>
+            <div class="filter-group"><label>时间</label><el-select v-model="recordDateFilter" class="full-select"><el-option label="全部时间" value="all" /><el-option label="最近 7 天" value="7" /><el-option label="最近 30 天" value="30" /><el-option label="最近 90 天" value="90" /></el-select></div>
+            <button class="clear-history" @click="clearHistory"><el-icon><Delete /></el-icon>清空记录</button>
+          </aside>
+
+          <section class="history-panel panel-card">
+            <div class="history-toolbar">
+              <div class="section-heading"><span class="heading-accent"></span><h2>历史记录</h2><span class="heading-sub">（共 {{ recordTotal }} 条）</span></div>
+              <div class="search-box"><el-icon><Search /></el-icon><input v-model="recordKeyword" placeholder="搜索我的学习记录…" @keyup.enter="searchRecords" /><button v-if="recordKeyword" @click="recordKeyword = ''; searchRecords()"><el-icon><Close /></el-icon></button></div>
+            </div>
+            <div v-loading="isRecordsLoading" class="history-table-wrap">
+              <table class="history-table">
+                <thead><tr><th>序号</th><th>类型</th><th class="title-column">内容标题（预览）</th><th>评分</th><th>批改模式</th><th>创建时间</th><th>操作</th></tr></thead>
+                <tbody>
+                  <tr v-for="(record, index) in recordItems" :key="record.id">
+                    <td>{{ String((recordPage - 1) * recordPageSize + index + 1).padStart(2, '0') }}</td>
+                    <td><span :class="['type-badge', record.type]"><el-icon><component :is="record.type === 'essay' ? EditPen : DocumentCopy" /></el-icon>{{ typeLabel(record.type) }}</span></td>
+                    <td class="title-cell"><strong>{{ record.title || '未命名练习' }}</strong><span>{{ (record.originalText || '').replace(/\s+/g, ' ').slice(0, 52) }}{{ (record.originalText || '').length > 52 ? '…' : '' }}</span></td>
+                    <td class="score-cell"><strong>{{ record.score }}</strong><span>/ 15</span></td>
+                    <td><span v-if="record.type === 'essay'" class="mode-badge">{{ modeLabel(record) }}</span><span v-else class="muted">—</span></td>
+                    <td class="date-cell">{{ formatDate(record.createdAt) }}</td>
+                    <td><div class="row-actions"><button class="table-action" @click="applyRecord(record)"><el-icon><View /></el-icon>查看</button><button class="table-action danger" @click="deleteRecord(record)"><el-icon><Delete /></el-icon>删除</button></div></td>
+                  </tr>
+                </tbody>
+              </table>
+              <div v-if="!isRecordsLoading && !recordItems.length" class="records-empty"><div class="empty-art small"><Clock /></div><h3>还没有学习记录</h3><p>完成一次翻译或作文批改后，记录会自动出现在这里。</p><button @click="setView('translation')">去完成第一次批改 <el-icon><CaretRight /></el-icon></button></div>
+            </div>
+            <div class="history-footer"><span>共 {{ recordTotal }} 条</span><el-select v-model="recordPageSize" class="page-size-select" @change="recordPage = 1; loadRecords()"><el-option :value="10" label="10 条/页" /><el-option :value="20" label="20 条/页" /><el-option :value="50" label="50 条/页" /></el-select><div class="pagination"><button :disabled="recordPage <= 1" @click="goPage(recordPage - 1)"><el-icon><ArrowUp class="rotate-left" /></el-icon></button><button v-for="page in recordPages" :key="page" :class="{ active: page === recordPage }" @click="goPage(page)">{{ page }}</button><button :disabled="recordPage >= recordPages" @click="goPage(recordPage + 1)"><el-icon><ArrowDown class="rotate-right" /></el-icon></button></div></div>
+          </section>
+        </div>
+      </template>
+    </main>
+
+    <el-dialog v-model="previewVisible" title="图片预览" width="min(92vw, 860px)" align-center class="image-dialog">
+      <div class="dialog-image-wrap"><img :src="previewUrl" alt="英文原图预览" /></div>
+    </el-dialog>
+  </div>
+</template>
