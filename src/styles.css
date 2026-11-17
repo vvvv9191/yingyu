@@ -379,3 +379,10 @@ mark { padding: 1px 3px; border-radius: 4px; font-weight: 700; }
   .history-footer { flex-wrap: wrap; gap: 9px; }
   .pagination { width: 100%; justify-content: flex-end; margin-left: 0; }
 }
+
+/* Keep all navigation actions reachable with the additional writing view. */
+@media (max-width: 1100px) {
+  .topbar { height: auto; min-height: 72px; flex-wrap: wrap; gap: 8px 16px; padding-top: 10px; padding-bottom: 10px; }
+  .main-nav { order: 3; width: 100%; overflow-x: auto; }
+  .nav-item { flex-shrink: 0; }
+}

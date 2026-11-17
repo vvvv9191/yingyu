@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { searchEssayKnowledge, addEssayKnowledge } from './anythingllm.js'
+import { searchEssayKnowledge, searchEssaySources, addEssayKnowledge } from './anythingllm.js'
+import { essayWriterMessages, normalizeWrittenEssay } from './essay-writer.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -564,7 +565,7 @@ function listRecords(searchParams, ownerId) {
     total: Number(db.prepare('SELECT COUNT(*) AS count FROM records WHERE owner_id = ?').get(ownerId).count),
     translation: Number(db.prepare("SELECT COUNT(*) AS count FROM records WHERE owner_id = ? AND type = 'translation'").get(ownerId).count),
     essay: Number(db.prepare("SELECT COUNT(*) AS count FROM records WHERE owner_id = ? AND type = 'essay'").get(ownerId).count),
-    average: Number(db.prepare("SELECT COALESCE(AVG(CASE WHEN mode <> 'auto' THEN score END), 0) AS average FROM records WHERE owner_id = ?").get(ownerId).average),
+    average: Number(db.prepare("SELECT COALESCE(AVG(CASE WHEN mode NOT IN ('auto', 'generate') THEN score END), 0) AS average FROM records WHERE owner_id = ?").get(ownerId).average),
   }
   return { items: rows.map(mapRecord), total, page, pageSize, stats }
 }
@@ -592,7 +593,7 @@ function getClientAddress(request) {
 }
 
 function rateLimitForPath(pathname) {
-  if (pathname === '/api/ocr' || pathname === '/api/translate' || pathname === '/api/grade') {
+  if (pathname === '/api/ocr' || pathname === '/api/translate' || pathname === '/api/grade' || pathname === '/api/essay/generate') {
     return { name: 'ai', limit: AI_RATE_LIMIT }
   }
   if (pathname.startsWith('/api/')) return { name: 'api', limit: API_RATE_LIMIT }
@@ -735,6 +736,22 @@ async function handleApi(request, response, url, ownerId) {
       prompt: AUTO_TRANSLATE_PROMPT,
       mode: 'auto',
       result,
+    })
+    sendJson(response, 200, { result, record })
+    return true
+  }
+  if (request.method === 'POST' && pathname === '/api/essay/generate') {
+    const body = await readBody(request)
+    const prompt = normalizeText(body.prompt)
+    if (!prompt) throw new AppError(400, '请输入作文题目或写作要求。')
+    if (prompt.length > 3000) throw new AppError(400, '作文题目和要求请控制在3000字符以内。')
+    const knowledge = await searchEssaySources(prompt)
+    const raw = await callDeepSeek(essayWriterMessages(prompt, knowledge), { temperature: 0.45, maxTokens: 6000 })
+    const result = normalizeWrittenEssay(raw, prompt, knowledge)
+    if (!result.essay) throw new AppError(502, 'AI 未返回完整作文，请重试。')
+    const record = saveRecord({
+      ownerId, recordId: body.recordId, type: 'essay', title: prompt.split(/\r?\n/)[0].slice(0, 60),
+      originalText: prompt, prompt, mode: 'generate', result,
     })
     sendJson(response, 200, { result, record })
     return true

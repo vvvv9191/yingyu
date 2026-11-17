@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import EssayWriter from './EssayWriter.vue'
 import {
   ArrowDown,
   ArrowUp,
@@ -38,11 +39,14 @@ const isPromptRecognizing = ref(false)
 const isAutoRecognizing = ref(false)
 const isAutoTranslating = ref(false)
 const isGrading = ref(false)
+const isEssayGenerating = ref(false)
+const isWriterRecognizing = ref(false)
+const writerOcrError = ref('')
 const isRecordsLoading = ref(false)
 const openExplanations = ref(new Set())
 const loadedRecordId = ref(null)
-const completedRecordIds = reactive({ translation: null, essay: null, autoTranslate: null })
-const completedSignatures = reactive({ translation: '', essay: '', autoTranslate: '' })
+const completedRecordIds = reactive({ translation: null, essay: null, autoTranslate: null, essayWriter: null })
+const completedSignatures = reactive({ translation: '', essay: '', autoTranslate: '', essayWriter: '' })
 
 const LOCAL_STATE_KEY = 'smart-grading-assistant:state:v2'
 const LOCAL_USER_KEY = 'smart-grading-assistant:user-id:v1'
@@ -52,6 +56,7 @@ let localStateHydrated = false
 let persistTimer = null
 
 const drafts = reactive({
+  essayWriter: { prompt: '', imageData: '', imageName: '' },
   translation: {
     inputMode: 'upload',
     text: '',
@@ -88,6 +93,7 @@ const drafts = reactive({
 })
 
 const results = reactive({
+  essayWriter: null,
   translation: null,
   essay: null,
   autoTranslate: null,
@@ -143,10 +149,10 @@ function apiFetch(input, init = {}) {
 function completionSignature(kind) {
   const draft = kind === 'autoTranslate' ? drafts.autoTranslate : drafts[kind]
   return JSON.stringify({
-    text: draft.text.trim(),
-    recognizedText: draft.recognizedText.trim(),
+    text: draft.text?.trim() || '',
+    recognizedText: draft.recognizedText?.trim() || '',
     prompt: draft.prompt?.trim() || '',
-    mode: kind === 'essay' ? draft.mode : kind === 'autoTranslate' ? 'auto' : '',
+    mode: kind === 'essayWriter' ? 'generate' : kind === 'essay' ? draft.mode : kind === 'autoTranslate' ? 'auto' : '',
   })
 }
 
@@ -244,7 +250,7 @@ function restoreLocalState() {
     if (!raw) return
     const saved = JSON.parse(raw)
     if (!saved || typeof saved !== 'object') return
-    if (saved.activeView === 'translation' || saved.activeView === 'essay' || saved.activeView === 'auto-translate' || saved.activeView === 'records') {
+    if (saved.activeView === 'translation' || saved.activeView === 'essay' || saved.activeView === 'auto-translate' || saved.activeView === 'records' || saved.activeView === 'essay-writer') {
       activeView.value = saved.activeView
     }
     for (const kind of Object.keys(drafts)) {
@@ -511,6 +517,95 @@ async function generateAutoTranslation() {
   }
 }
 
+async function uploadWriterImage(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file || isWriterRecognizing.value || isEssayGenerating.value) return
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    ElMessage.warning('请选择 JPG、PNG 或 WEBP 图片。')
+    return
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    ElMessage.warning('题目图片不能超过12MB，请压缩后上传。')
+    return
+  }
+  isWriterRecognizing.value = true
+  writerOcrError.value = ''
+  try {
+    drafts.essayWriter.imageData = await readFileAsDataUrl(file)
+    drafts.essayWriter.imageName = file.name
+    drafts.essayWriter.prompt = ''
+  } catch {
+    writerOcrError.value = '图片读取失败，请重新上传。'
+    return
+  } finally {
+    isWriterRecognizing.value = false
+  }
+  await recognizeWriterImage()
+}
+
+async function recognizeWriterImage() {
+  if (!drafts.essayWriter.imageData || isWriterRecognizing.value || isEssayGenerating.value) return
+  isWriterRecognizing.value = true
+  writerOcrError.value = ''
+  try {
+    const response = await apiFetch('/api/ocr', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageData: drafts.essayWriter.imageData, type: 'essay', purpose: 'prompt' }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '图片识别失败')
+    const text = typeof payload.text === 'string' ? payload.text.trim() : ''
+    if (!text) throw new Error('未识别到题目文字，请重拍或手动输入。')
+    drafts.essayWriter.prompt = text
+    if (text.length > 3000) {
+      writerOcrError.value = '识别内容超过3000字符，请删去无关文字后生成作文。'
+    } else {
+      ElMessage.success('题目已识别，请核对开头句与字数要求后生成作文。')
+    }
+  } catch (error) {
+    writerOcrError.value = `${error.message || '图片识别失败'} 可重新识别或手动输入题目。`
+  } finally {
+    isWriterRecognizing.value = false
+  }
+}
+
+function removeWriterImage() {
+  drafts.essayWriter.imageData = ''
+  drafts.essayWriter.imageName = ''
+  writerOcrError.value = ''
+}
+
+async function generateEssay() {
+  const prompt = drafts.essayWriter.prompt.trim()
+  if (!prompt || isEssayGenerating.value || isWriterRecognizing.value) return
+  if (prompt.length > 3000) {
+    ElMessage.warning('请将题目和要求缩减到3000字符以内。')
+    return
+  }
+  const signature = completionSignature('essayWriter')
+  isEssayGenerating.value = true
+  try {
+    const response = await apiFetch('/api/essay/generate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, recordId: reusableRecordId('essayWriter') }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '作文生成失败')
+    results.essayWriter = payload.result
+    completedRecordIds.essayWriter = payload.record?.id || null
+    completedSignatures.essayWriter = payload.record?.id ? signature : ''
+    loadedRecordId.value = payload.record?.id || null
+    ElMessage.success('参考作文已生成，并保存到学习记录。')
+    await nextTick()
+    document.querySelector('.writer-result-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  } catch (error) {
+    ElMessage.error(error.message || '作文生成失败，请稍后重试。')
+  } finally {
+    isEssayGenerating.value = false
+  }
+}
+
 async function copyText(text, successMessage = '已复制') {
   if (!text) {
     ElMessage.info('暂无可复制内容。')
@@ -669,11 +764,13 @@ function formatDate(value) {
 }
 
 function typeLabel(type, mode = '') {
+  if (mode === 'generate') return '题目写作'
   if (mode === 'auto') return '自动翻译'
   return type === 'essay' ? '作文' : '翻译'
 }
 
 function modeLabel(record) {
+  if (record.mode === 'generate') return '知识库参考写作'
   if (record.mode === 'auto') return '高分参考译文'
   if (record.type !== 'essay') return '—'
   return record.mode === 'advanced' ? '进阶润色' : '基础纠错'
@@ -728,6 +825,16 @@ function goPage(page) {
 }
 
 function applyRecord(record) {
+  if (record.mode === 'generate') {
+    removeWriterImage()
+    drafts.essayWriter.prompt = record.prompt || record.originalText || ''
+    results.essayWriter = record.result
+    loadedRecordId.value = record.id
+    rememberCompletion('essayWriter', record.id)
+    activeView.value = 'essay-writer'
+    ElMessage.success('已恢复作文与写作技巧。')
+    return
+  }
   if (record.mode === 'auto') {
     const draft = drafts.autoTranslate
     draft.inputMode = 'text'
@@ -776,7 +883,7 @@ async function deleteRecord(record) {
     if (!response.ok) throw new Error(payload.error || '删除失败')
     ElMessage.success('记录已删除。')
     if (loadedRecordId.value === record.id) {
-      const kind = record.mode === 'auto' ? 'autoTranslate' : record.type === 'essay' ? 'essay' : 'translation'
+      const kind = record.mode === 'generate' ? 'essayWriter' : record.mode === 'auto' ? 'autoTranslate' : record.type === 'essay' ? 'essay' : 'translation'
       results[kind] = null
       clearCompletion(kind)
       loadedRecordId.value = null
@@ -808,9 +915,11 @@ async function clearHistory() {
     results.translation = null
     results.essay = null
     results.autoTranslate = null
+    results.essayWriter = null
     clearCompletion('translation')
     clearCompletion('essay')
     clearCompletion('autoTranslate')
+    clearCompletion('essayWriter')
     ElMessage.success('学习记录已清空。')
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error(error.message || '清空失败')
@@ -860,6 +969,9 @@ onBeforeUnmount(() => {
         <button :class="['nav-item', { active: activeView === 'auto-translate' }]" @click="setView('auto-translate')">
           <el-icon><MagicStick /></el-icon><span>自动翻译</span>
         </button>
+        <button :class="['nav-item', { active: activeView === 'essay-writer' }]" @click="setView('essay-writer')">
+          <el-icon><EditPen /></el-icon><span>题目写作</span>
+        </button>
       </nav>
       <div class="top-actions">
         <button :class="['history-link', { active: activeView === 'records' }]" @click="setView('records')">学习记录</button>
@@ -868,7 +980,12 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="page-wrap">
-      <template v-if="activeView === 'auto-translate'">
+      <EssayWriter v-if="activeView === 'essay-writer'" v-model:prompt="drafts.essayWriter.prompt"
+        :result="results.essayWriter" :busy="isEssayGenerating" :recognizing="isWriterRecognizing"
+        :image-data="drafts.essayWriter.imageData" :image-name="drafts.essayWriter.imageName" :ocr-error="writerOcrError"
+        @upload="uploadWriterImage" @recognize="recognizeWriterImage" @remove-image="removeWriterImage"
+        @generate="generateEssay" @copy="copyText" />
+      <template v-else-if="activeView === 'auto-translate'">
         <section class="page-hero auto-translate-hero">
           <div class="hero-heading">
             <div class="hero-icon"><el-icon><MagicStick /></el-icon></div>
@@ -1203,7 +1320,7 @@ onBeforeUnmount(() => {
                     <td>{{ String((recordPage - 1) * recordPageSize + index + 1).padStart(2, '0') }}</td>
                     <td><span :class="['type-badge', record.type, { auto: record.mode === 'auto' }]" ><el-icon><component :is="record.mode === 'auto' ? MagicStick : record.type === 'essay' ? EditPen : DocumentCopy" /></el-icon>{{ typeLabel(record.type, record.mode) }}</span></td>
                     <td class="title-cell"><strong>{{ record.title || '未命名练习' }}</strong><span>{{ (record.originalText || '').replace(/\s+/g, ' ').slice(0, 52) }}{{ (record.originalText || '').length > 52 ? '…' : '' }}</span></td>
-                    <td class="score-cell"><template v-if="record.mode === 'auto'"><strong>—</strong></template><template v-else><strong>{{ record.score }}</strong><span>/ 15</span></template></td>
+                    <td class="score-cell"><template v-if="record.mode === 'auto' || record.mode === 'generate'"><strong>—</strong></template><template v-else><strong>{{ record.score }}</strong><span>/ 15</span></template></td>
                     <td><span v-if="record.mode === 'auto' || record.type === 'essay'" class="mode-badge">{{ modeLabel(record) }}</span><span v-else class="muted">—</span></td>
                     <td class="date-cell">{{ formatDate(record.createdAt) }}</td>
                     <td><div class="row-actions"><button class="table-action" @click="applyRecord(record)"><el-icon><View /></el-icon>查看</button><button class="table-action danger" @click="deleteRecord(record)"><el-icon><Delete /></el-icon>删除</button></div></td>

@@ -1,8 +1,8 @@
-export async function searchEssayKnowledge(text, { env = process.env, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
+export async function searchEssaySources(text, { env = process.env, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
   const baseUrl = (env.ANYTHINGLLM_URL || '').trim().replace(/\/+$/, '')
   const apiKey = (env.ANYTHINGLLM_API_KEY || '').trim()
   const slug = (env.ANYTHINGLLM_WORKSPACE_SLUG || env.ANYTHINGLLM_WORKSPACE || '').trim()
-  if (!baseUrl || !apiKey || !slug) return ''
+  if (!baseUrl || !apiKey || !slug) return { status: 'unconfigured', sources: [] }
   try {
     const response = await fetchImpl(`${baseUrl}/api/v1/workspace/${encodeURIComponent(slug)}/vector-search`, {
       method: 'POST',
@@ -12,17 +12,27 @@ export async function searchEssayKnowledge(text, { env = process.env, fetchImpl 
     })
     if (!response.ok) throw new Error('Retrieval failed')
     const payload = await response.json()
-    if (!Array.isArray(payload?.results)) return ''
-    const snippets = payload.results
-      .map((item) => typeof item?.text === 'string' ? item.text.trim() : '')
-      .filter(Boolean)
-    return [...new Set(snippets)].slice(0, 4)
-      .map((snippet, index) => `[参考片段 ${index + 1}]\n${snippet.slice(0, 2000)}`).join('\n\n')
+    if (!Array.isArray(payload?.results)) throw new Error('Invalid retrieval response')
+    const seen = new Set()
+    const sources = []
+    for (const item of payload.results) {
+      const snippet = typeof item?.text === 'string' ? item.text.trim().slice(0, 2000) : ''
+      if (!snippet || seen.has(snippet)) continue
+      seen.add(snippet)
+      sources.push({ id: `K${sources.length + 1}`, text: snippet })
+      if (sources.length === 4) break
+    }
+    return { status: sources.length ? 'available' : 'empty', sources }
   } catch {
     // Do not log provider responses, URLs or credentials. Retrieval is optional.
-    console.warn('[anythingllm] 知识库检索不可用，已回退到原有润色。')
-    return ''
+    console.warn('[anythingllm] 知识库检索不可用，将使用普通 AI 功能。')
+    return { status: 'unavailable', sources: [] }
   }
+}
+
+export async function searchEssayKnowledge(text, options) {
+  const { sources } = await searchEssaySources(text, options)
+  return sources.map((source, index) => `[参考片段 ${index + 1}]\n${source.text}`).join('\n\n')
 }
 
 export function addEssayKnowledge(messages, knowledge) {
