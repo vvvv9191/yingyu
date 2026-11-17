@@ -212,6 +212,39 @@ mark { padding: 1px 3px; border-radius: 4px; font-weight: 700; }
 .overview-list li::before { content: '•'; margin-right: 5px; color: #6659ef; font-weight: 900; }
 .ai-score-note { display: flex; align-items: center; gap: 5px; margin-top: 10px; color: #9096af; font-size: 11px; }
 
+/* Automatic translation */
+.auto-translate-grid { grid-template-columns: 405px minmax(0, 1fr); }
+.auto-input-panel { min-height: 660px; }
+.auto-source-switch button { min-width: 0; }
+.auto-upload-area { margin-bottom: 14px; }
+.auto-editor-input .el-textarea__inner { min-height: 194px; }
+.auto-requirements { margin-top: 17px; padding: 14px 13px; border-radius: 13px; color: #565d83; background: linear-gradient(135deg, #f5f3ff, #f1f0ff); }
+.auto-requirements-title { display: flex; align-items: center; gap: 7px; color: #505876; font-size: 14px; }
+.auto-requirements-title .el-icon { color: #665bf0; font-size: 16px; }
+.auto-requirements-title span { color: #7b82a3; font-size: 12px; font-weight: 400; }
+.auto-requirements-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin-top: 12px; }
+.auto-requirements-grid span { display: flex; align-items: flex-start; gap: 6px; color: #5c6488; font-size: 12px; line-height: 1.45; }
+.auto-requirements-grid .el-icon { flex: 0 0 auto; color: #7166f2; font-size: 14px; }
+.auto-primary-action { margin-top: 20px; }
+.auto-result-panel { min-height: 660px; }
+.auto-result-heading { margin-bottom: 16px; }
+.copy-all-button, .copy-inline-button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #d7d4ff; border-radius: 11px; color: #5e52e8; background: #fbfaff; font-size: 13px; font-weight: 700; transition: .18s ease; }
+.copy-all-button { height: 40px; padding: 0 13px; }
+.copy-inline-button { height: 30px; padding: 0 9px; margin-left: auto; border-radius: 8px; font-size: 11px; }
+.copy-all-button:hover, .copy-inline-button:hover { border-color: #938bff; background: #f1efff; }
+.auto-result-content { display: flex; flex-direction: column; gap: 15px; }
+.auto-result-card { overflow: hidden; border: 1px solid #e1e1f6; border-radius: 15px; background: #fff; }
+.auto-card-title { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 18px; color: #3f3a98; background: linear-gradient(90deg, #f0efff, #f8f7ff); font-size: 17px; }
+.auto-card-title .el-icon { color: #6255ee; font-size: 21px; }
+.auto-card-title strong { font-weight: 800; }
+.auto-analysis-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 17px 20px 19px 39px; color: #4f5676; font-size: 14px; line-height: 1.65; }
+.auto-analysis-list li::marker { color: #6255ee; font-size: 18px; }
+.auto-empty-copy { margin: 0; padding: 17px 20px 19px; color: #7f86a4; font-size: 13px; }
+.auto-translation-text { margin: 0; padding: 18px 22px 21px; color: #242c4a; font-size: 20px; line-height: 1.7; white-space: pre-wrap; }
+.auto-score-note { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-radius: 11px; color: #646b8c; background: #f3f1ff; font-size: 12px; }
+.auto-score-note .el-icon { color: #6d62ef; font-size: 15px; }
+.type-badge.auto { color: #5a4be6; background: #eeecff; }
+
 /* Learning records */
 .records-hero { padding-bottom: 20px; }
 .records-layout { display: grid; grid-template-columns: 350px minmax(0, 1fr); gap: 16px; align-items: stretch; }
@@ -319,6 +352,11 @@ mark { padding: 1px 3px; border-radius: 4px; font-weight: 700; }
   .input-panel, .result-panel, .stats-panel, .history-panel { padding: 15px 13px 13px; }
   .source-switch { gap: 6px; }
   .source-switch button { padding: 0 5px; font-size: 12px; }
+  .auto-requirements-grid { grid-template-columns: 1fr; gap: 7px; }
+  .auto-card-title { min-height: 47px; padding: 0 13px; font-size: 15px; }
+  .auto-analysis-list { padding: 13px 15px 15px 31px; font-size: 13px; }
+  .auto-translation-text { padding: 15px 16px 17px; font-size: 16px; }
+  .copy-all-button { height: 34px; padding: 0 9px; font-size: 11px; }
   .prompt-label { align-items: flex-start; }
   .prompt-label-tools { gap: 5px; }
   .prompt-label .optional { display: none; }

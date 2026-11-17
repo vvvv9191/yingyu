@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown,
@@ -30,14 +30,26 @@ import {
 const activeView = ref('translation')
 const fileInput = ref(null)
 const promptFileInput = ref(null)
+const autoFileInput = ref(null)
 const previewVisible = ref(false)
 const previewUrl = ref('')
 const isRecognizing = ref(false)
 const isPromptRecognizing = ref(false)
+const isAutoRecognizing = ref(false)
+const isAutoTranslating = ref(false)
 const isGrading = ref(false)
 const isRecordsLoading = ref(false)
 const openExplanations = ref(new Set())
 const loadedRecordId = ref(null)
+const completedRecordIds = reactive({ translation: null, essay: null, autoTranslate: null })
+const completedSignatures = reactive({ translation: '', essay: '', autoTranslate: '' })
+
+const LOCAL_STATE_KEY = 'smart-grading-assistant:state:v2'
+const LOCAL_USER_KEY = 'smart-grading-assistant:user-id:v1'
+const MAX_PERSISTED_IMAGE_LENGTH = 900_000
+let clientUserId = ''
+let localStateHydrated = false
+let persistTimer = null
 
 const drafts = reactive({
   translation: {
@@ -65,11 +77,20 @@ const drafts = reactive({
     imageName: '',
     mode: 'basic',
   },
+  autoTranslate: {
+    inputMode: 'text',
+    text: '',
+    recognizedText: '',
+    imagePreview: '',
+    imageData: '',
+    imageName: '',
+  },
 })
 
 const results = reactive({
   translation: null,
   essay: null,
+  autoTranslate: null,
 })
 
 const recordItems = ref([])
@@ -84,6 +105,9 @@ const recordStats = ref({ total: 0, translation: 0, essay: 0, average: 0 })
 const activeKind = computed(() => (activeView.value === 'essay' ? 'essay' : 'translation'))
 const activeDraft = computed(() => drafts[activeKind.value])
 const activeResult = computed(() => results[activeKind.value])
+const autoDraft = computed(() => drafts.autoTranslate)
+const autoResult = computed(() => results.autoTranslate)
+const isAutoTranslate = computed(() => activeView.value === 'auto-translate')
 const isEssay = computed(() => activeKind.value === 'essay')
 const pageTitle = computed(() => (isEssay.value ? '作文批改' : '翻译批改'))
 const pageDescription = computed(() => (
@@ -93,6 +117,155 @@ const pageDescription = computed(() => (
 ))
 const scoreLabel = computed(() => (isEssay.value ? '作文评分' : '翻译评分'))
 const recordPages = computed(() => Math.max(1, Math.ceil(recordTotal.value / recordPageSize.value)))
+
+function getClientUserId() {
+  if (clientUserId) return clientUserId
+  try {
+    clientUserId = localStorage.getItem(LOCAL_USER_KEY) || ''
+    if (!clientUserId) {
+      clientUserId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `user_${crypto.randomUUID()}`
+        : `user_${Date.now()}_${Math.random().toString(36).slice(2)}`
+      localStorage.setItem(LOCAL_USER_KEY, clientUserId)
+    }
+  } catch {
+    clientUserId = `user_${Date.now()}_${Math.random().toString(36).slice(2)}`
+  }
+  return clientUserId
+}
+
+function apiFetch(input, init = {}) {
+  const headers = new Headers(init.headers || {})
+  headers.set('X-User-Id', getClientUserId())
+  return fetch(input, { ...init, headers })
+}
+
+function completionSignature(kind) {
+  const draft = kind === 'autoTranslate' ? drafts.autoTranslate : drafts[kind]
+  return JSON.stringify({
+    text: draft.text.trim(),
+    recognizedText: draft.recognizedText.trim(),
+    prompt: draft.prompt?.trim() || '',
+    mode: kind === 'essay' ? draft.mode : kind === 'autoTranslate' ? 'auto' : '',
+  })
+}
+
+function reusableRecordId(kind) {
+  return completedSignatures[kind] && completedSignatures[kind] === completionSignature(kind)
+    ? completedRecordIds[kind]
+    : null
+}
+
+function rememberCompletion(kind, recordId) {
+  completedRecordIds[kind] = recordId || null
+  completedSignatures[kind] = recordId ? completionSignature(kind) : ''
+}
+
+function clearCompletion(kind) {
+  completedRecordIds[kind] = null
+  completedSignatures[kind] = ''
+}
+
+function draftForStorage(draft) {
+  const copy = { ...draft }
+  for (const key of ['imageData', 'imagePreview', 'promptImageData', 'promptImagePreview']) {
+    if (typeof copy[key] === 'string' && copy[key].length > MAX_PERSISTED_IMAGE_LENGTH) copy[key] = ''
+  }
+  if (!copy.imageData) copy.imagePreview = ''
+  if (!copy.promptImageData) copy.promptImagePreview = ''
+  return copy
+}
+
+function copyResultForStorage(result) {
+  if (!result) return null
+  try {
+    return JSON.parse(JSON.stringify(result))
+  } catch {
+    return null
+  }
+}
+
+function buildLocalState(includeImages = true) {
+  const savedDrafts = Object.fromEntries(Object.entries(drafts).map(([kind, draft]) => {
+    const copy = draftForStorage(draft)
+    if (!includeImages) {
+      copy.imageData = ''
+      copy.imagePreview = ''
+      copy.promptImageData = ''
+      copy.promptImagePreview = ''
+    }
+    return [kind, copy]
+  }))
+  return {
+    version: 2,
+    activeView: activeView.value,
+    drafts: savedDrafts,
+    results: Object.fromEntries(Object.entries(results).map(([kind, result]) => [kind, copyResultForStorage(result)])),
+    openExplanations: Array.from(openExplanations.value),
+    loadedRecordId: loadedRecordId.value,
+    completedRecordIds: { ...completedRecordIds },
+    completedSignatures: { ...completedSignatures },
+    recordFilters: {
+      keyword: recordKeyword.value,
+      type: recordTypeFilter.value,
+      date: recordDateFilter.value,
+      page: recordPage.value,
+      pageSize: recordPageSize.value,
+    },
+  }
+}
+
+function persistLocalState() {
+  if (!localStateHydrated || typeof localStorage === 'undefined') return
+  const fullState = buildLocalState(true)
+  try {
+    localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(fullState))
+  } catch {
+    // Large image data URLs can exceed browser quotas. Keep text/results even
+    // when a photo itself cannot be cached locally.
+    try {
+      localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(buildLocalState(false)))
+    } catch {
+      // Persistence is best-effort; the server-side completed record remains.
+    }
+  }
+}
+
+function queuePersistLocalState() {
+  if (!localStateHydrated) return
+  clearTimeout(persistTimer)
+  persistTimer = setTimeout(persistLocalState, 120)
+}
+
+function restoreLocalState() {
+  if (typeof localStorage === 'undefined') return
+  try {
+    const raw = localStorage.getItem(LOCAL_STATE_KEY)
+    if (!raw) return
+    const saved = JSON.parse(raw)
+    if (!saved || typeof saved !== 'object') return
+    if (saved.activeView === 'translation' || saved.activeView === 'essay' || saved.activeView === 'auto-translate' || saved.activeView === 'records') {
+      activeView.value = saved.activeView
+    }
+    for (const kind of Object.keys(drafts)) {
+      if (saved.drafts?.[kind] && typeof saved.drafts[kind] === 'object') Object.assign(drafts[kind], saved.drafts[kind])
+      if (Object.prototype.hasOwnProperty.call(saved.results || {}, kind)) results[kind] = saved.results[kind] || null
+      if (Object.prototype.hasOwnProperty.call(saved.completedRecordIds || {}, kind)) completedRecordIds[kind] = saved.completedRecordIds[kind] || null
+      if (Object.prototype.hasOwnProperty.call(saved.completedSignatures || {}, kind)) completedSignatures[kind] = saved.completedSignatures[kind] || ''
+    }
+    if (Array.isArray(saved.openExplanations)) openExplanations.value = new Set(saved.openExplanations)
+    loadedRecordId.value = saved.loadedRecordId || null
+    if (saved.recordFilters) {
+      recordKeyword.value = typeof saved.recordFilters.keyword === 'string' ? saved.recordFilters.keyword : ''
+      if (['all', 'translation', 'essay'].includes(saved.recordFilters.type)) recordTypeFilter.value = saved.recordFilters.type
+      if (['all', '7', '30', '90'].includes(String(saved.recordFilters.date))) recordDateFilter.value = String(saved.recordFilters.date)
+      recordPage.value = Math.max(1, Number(saved.recordFilters.page) || 1)
+      recordPageSize.value = [10, 20, 50].includes(Number(saved.recordFilters.pageSize)) ? Number(saved.recordFilters.pageSize) : 10
+    }
+  } catch {
+    try { localStorage.removeItem(LOCAL_STATE_KEY) } catch { /* ignore invalid local state */ }
+  }
+}
 
 function setView(view) {
   activeView.value = view
@@ -111,6 +284,10 @@ function triggerFile() {
 
 function triggerPromptFile() {
   promptFileInput.value?.click()
+}
+
+function triggerAutoFile() {
+  autoFileInput.value?.click()
 }
 
 function readFileAsDataUrl(file) {
@@ -172,6 +349,32 @@ async function handlePromptFileChange(event) {
   }
 }
 
+async function handleAutoFileChange(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) {
+    ElMessage.warning('请选择 JPG、PNG 或 WEBP 图片。')
+    return
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    ElMessage.warning('图片建议不超过 12MB，请先压缩后上传。')
+    return
+  }
+  try {
+    const dataUrl = await readFileAsDataUrl(file)
+    autoDraft.value.imageData = dataUrl
+    autoDraft.value.imagePreview = dataUrl
+    autoDraft.value.imageName = file.name
+    autoDraft.value.text = ''
+    autoDraft.value.recognizedText = ''
+    previewUrl.value = dataUrl
+    ElMessage.success('中文图片已加载，可以开始识别。')
+  } catch {
+    ElMessage.error('图片读取失败，请重试。')
+  }
+}
+
 function clearImage() {
   activeDraft.value.imageData = ''
   activeDraft.value.imagePreview = ''
@@ -194,7 +397,7 @@ async function recognizeImage() {
   }
   isRecognizing.value = true
   try {
-    const response = await fetch('/api/ocr', {
+    const response = await apiFetch('/api/ocr', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ imageData: draft.imageData, type: activeKind.value }),
@@ -222,7 +425,7 @@ async function recognizePromptImage() {
   }
   isPromptRecognizing.value = true
   try {
-    const response = await fetch('/api/ocr', {
+    const response = await apiFetch('/api/ocr', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ imageData: draft.promptImageData, type: activeKind.value, purpose: 'prompt' }),
@@ -241,6 +444,101 @@ async function recognizePromptImage() {
   }
 }
 
+function clearAutoImage() {
+  autoDraft.value.imageData = ''
+  autoDraft.value.imagePreview = ''
+  autoDraft.value.imageName = ''
+  previewUrl.value = ''
+}
+
+async function recognizeAutoImage() {
+  if (!autoDraft.value.imageData) {
+    ElMessage.info('请先上传一张中文图片。')
+    return ''
+  }
+  isAutoRecognizing.value = true
+  try {
+    const response = await apiFetch('/api/ocr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageData: autoDraft.value.imageData, type: 'translation', purpose: 'auto' }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '中文识别失败')
+    autoDraft.value.text = payload.text || ''
+    autoDraft.value.recognizedText = autoDraft.value.text
+    if (!autoDraft.value.text) throw new Error('没有识别出可编辑的中文文字')
+    ElMessage.success('中文识别完成，请检查并编辑内容。')
+    return autoDraft.value.text
+  } catch (error) {
+    ElMessage.error(error.message || '中文识别失败，请稍后重试。')
+    return ''
+  } finally {
+    isAutoRecognizing.value = false
+  }
+}
+
+async function generateAutoTranslation() {
+  if (!autoDraft.value.text.trim() && autoDraft.value.imageData) await recognizeAutoImage()
+  if (!autoDraft.value.text.trim()) {
+    ElMessage.warning('请先输入中文，或上传图片并完成识别。')
+    return
+  }
+  isAutoTranslating.value = true
+  try {
+    const response = await apiFetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: autoDraft.value.text.trim(),
+        recognizedText: autoDraft.value.recognizedText.trim() || autoDraft.value.text.trim(),
+        title: autoDraft.value.text.trim().split(/\r?\n/)[0].slice(0, 36),
+        recordId: reusableRecordId('autoTranslate'),
+      }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.error || '自动翻译失败')
+    results.autoTranslate = payload.result
+    loadedRecordId.value = payload.record?.id || null
+    rememberCompletion('autoTranslate', payload.record?.id)
+    ElMessage.success('英文参考译文已生成，并保存到学习记录。')
+    await nextTick()
+    document.querySelector('.auto-result-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  } catch (error) {
+    ElMessage.error(error.message || '自动翻译失败，请稍后重试。')
+  } finally {
+    isAutoTranslating.value = false
+  }
+}
+
+async function copyText(text, successMessage = '已复制') {
+  if (!text) {
+    ElMessage.info('暂无可复制内容。')
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(successMessage)
+  } catch {
+    ElMessage.error('复制失败，请手动选择文本复制。')
+  }
+}
+
+function copyAutoTranslation() {
+  copyText(autoResult.value?.translation || '', '英文参考译文已复制')
+}
+
+function copyAutoAnalysis() {
+  const analysis = (autoResult.value?.analysis || []).filter(Boolean).join('\n')
+  copyText(analysis, '翻译难点分析已复制')
+}
+
+function copyAutoAll() {
+  if (!autoResult.value) return
+  const analysis = (autoResult.value.analysis || []).map((item) => `- ${item}`).join('\n')
+  copyText(`翻译难点分析\n${analysis}\n\n英文参考译文\n${autoResult.value.translation || ''}`, '翻译结果已复制')
+}
+
 async function beginGrading() {
   const draft = activeDraft.value
   if (!draft.text.trim() && draft.imageData) await recognizeImage()
@@ -252,7 +550,7 @@ async function beginGrading() {
   isGrading.value = true
   openExplanations.value = new Set()
   try {
-    const response = await fetch('/api/grade', {
+    const response = await apiFetch('/api/grade', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -262,12 +560,14 @@ async function beginGrading() {
         prompt: draft.prompt.trim(),
         mode: isEssay.value ? draft.mode : '',
         title: buildTitle(draft),
+        recordId: reusableRecordId(activeKind.value),
       }),
     })
     const payload = await response.json()
     if (!response.ok) throw new Error(payload.error || '批改失败')
     results[activeKind.value] = payload.result
     loadedRecordId.value = payload.record?.id || null
+    rememberCompletion(activeKind.value, payload.record?.id)
     ElMessage.success('批改完成，已自动保存到学习记录。')
     await nextTick()
     document.querySelector('.result-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -290,6 +590,7 @@ function changeEssayMode(mode) {
   activeDraft.value.mode = mode
   if (results.essay) {
     results.essay = null
+    clearCompletion('essay')
     ElMessage.info('批改模式已切换，请点击“开始批改”生成新的结果。')
   }
 }
@@ -367,11 +668,13 @@ function formatDate(value) {
   }).format(date).replace(/\//g, '-')
 }
 
-function typeLabel(type) {
+function typeLabel(type, mode = '') {
+  if (mode === 'auto') return '自动翻译'
   return type === 'essay' ? '作文' : '翻译'
 }
 
 function modeLabel(record) {
+  if (record.mode === 'auto') return '高分参考译文'
   if (record.type !== 'essay') return '—'
   return record.mode === 'advanced' ? '进阶润色' : '基础纠错'
 }
@@ -395,7 +698,7 @@ async function loadRecords() {
     const dates = dateQuery()
     if (dates.from) params.set('from', dates.from)
     if (dates.to) params.set('to', dates.to)
-    const response = await fetch(`/api/records?${params.toString()}`)
+    const response = await apiFetch(`/api/records?${params.toString()}`)
     const payload = await response.json()
     if (!response.ok) throw new Error(payload.error || '记录加载失败')
     recordItems.value = payload.items || []
@@ -425,6 +728,21 @@ function goPage(page) {
 }
 
 function applyRecord(record) {
+  if (record.mode === 'auto') {
+    const draft = drafts.autoTranslate
+    draft.inputMode = 'text'
+    draft.text = record.originalText || ''
+    draft.recognizedText = record.recognizedText || record.originalText || ''
+    draft.imagePreview = ''
+    draft.imageData = ''
+    draft.imageName = ''
+    results.autoTranslate = record.result
+    loadedRecordId.value = record.id
+    rememberCompletion('autoTranslate', record.id)
+    activeView.value = 'auto-translate'
+    ElMessage.success('已恢复这次自动翻译内容。')
+    return
+  }
   const kind = record.type === 'essay' ? 'essay' : 'translation'
   const draft = drafts[kind]
   draft.inputMode = 'text'
@@ -440,6 +758,7 @@ function applyRecord(record) {
   if (kind === 'essay') draft.mode = record.mode || 'basic'
   results[kind] = record.result
   loadedRecordId.value = record.id
+  rememberCompletion(kind, record.id)
   activeView.value = kind
   openExplanations.value = new Set()
   ElMessage.success('已恢复这次批改的完整内容。')
@@ -452,10 +771,16 @@ async function deleteRecord(record) {
       confirmButtonText: '删除',
       cancelButtonText: '取消',
     })
-    const response = await fetch(`/api/records/${record.id}`, { method: 'DELETE' })
+    const response = await apiFetch(`/api/records/${record.id}`, { method: 'DELETE' })
     const payload = await response.json()
     if (!response.ok) throw new Error(payload.error || '删除失败')
     ElMessage.success('记录已删除。')
+    if (loadedRecordId.value === record.id) {
+      const kind = record.mode === 'auto' ? 'autoTranslate' : record.type === 'essay' ? 'essay' : 'translation'
+      results[kind] = null
+      clearCompletion(kind)
+      loadedRecordId.value = null
+    }
     if (recordItems.value.length === 1 && recordPage.value > 1) recordPage.value -= 1
     await loadRecords()
   } catch (error) {
@@ -474,11 +799,18 @@ async function clearHistory() {
       confirmButtonText: '全部清空',
       cancelButtonText: '取消',
     })
-    const response = await fetch('/api/records', { method: 'DELETE' })
+    const response = await apiFetch('/api/records', { method: 'DELETE' })
     const payload = await response.json()
     if (!response.ok) throw new Error(payload.error || '清空失败')
     recordPage.value = 1
     await loadRecords()
+    loadedRecordId.value = null
+    results.translation = null
+    results.essay = null
+    results.autoTranslate = null
+    clearCompletion('translation')
+    clearCompletion('essay')
+    clearCompletion('autoTranslate')
     ElMessage.success('学习记录已清空。')
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error(error.message || '清空失败')
@@ -490,9 +822,24 @@ function openImagePreview() {
   previewVisible.value = true
 }
 
+restoreLocalState()
+localStateHydrated = true
+
+watch(
+  [activeView, drafts, results, openExplanations, loadedRecordId, completedRecordIds, completedSignatures, recordKeyword, recordTypeFilter, recordDateFilter, recordPage, recordPageSize],
+  queuePersistLocalState,
+  { deep: true },
+)
 watch([recordTypeFilter, recordDateFilter], changeRecordFilter)
 onMounted(() => {
+  getClientUserId()
+  window.addEventListener('beforeunload', persistLocalState)
   loadRecords()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', persistLocalState)
+  clearTimeout(persistTimer)
+  persistLocalState()
 })
 </script>
 
@@ -510,6 +857,9 @@ onMounted(() => {
         <button :class="['nav-item', { active: activeView === 'essay' }]" @click="setView('essay')">
           <el-icon><EditPen /></el-icon><span>作文</span>
         </button>
+        <button :class="['nav-item', { active: activeView === 'auto-translate' }]" @click="setView('auto-translate')">
+          <el-icon><MagicStick /></el-icon><span>自动翻译</span>
+        </button>
       </nav>
       <div class="top-actions">
         <button :class="['history-link', { active: activeView === 'records' }]" @click="setView('records')">学习记录</button>
@@ -518,7 +868,123 @@ onMounted(() => {
     </header>
 
     <main class="page-wrap">
-      <template v-if="activeView !== 'records'">
+      <template v-if="activeView === 'auto-translate'">
+        <section class="page-hero auto-translate-hero">
+          <div class="hero-heading">
+            <div class="hero-icon"><el-icon><MagicStick /></el-icon></div>
+            <div>
+              <h1>自动翻译</h1>
+              <p>输入中文内容，AI 自动生成高质量英文译文，并提供翻译难点分析</p>
+            </div>
+          </div>
+        </section>
+
+        <div class="workspace-grid auto-translate-grid">
+          <aside class="input-panel panel-card auto-input-panel">
+            <div class="section-heading"><span class="heading-accent"></span><h2>输入内容</h2></div>
+
+            <div class="source-switch auto-source-switch">
+              <button :class="{ selected: autoDraft.inputMode === 'text' }" @click="autoDraft.inputMode = 'text'">
+                <el-icon><EditPen /></el-icon>直接输入中文
+              </button>
+              <button :class="{ selected: autoDraft.inputMode === 'upload' }" @click="autoDraft.inputMode = 'upload'">
+                <el-icon><UploadFilled /></el-icon>上传图片识别
+              </button>
+            </div>
+
+            <input ref="autoFileInput" class="hidden-input" type="file" accept="image/*" @change="handleAutoFileChange" />
+            <div v-if="autoDraft.inputMode === 'upload'" class="upload-area auto-upload-area">
+              <div v-if="!autoDraft.imagePreview" class="upload-empty" @click="triggerAutoFile">
+                <el-icon><UploadFilled /></el-icon>
+                <strong>点击上传中文照片</strong>
+                <span>支持印刷体或手写 · JPG / PNG / WEBP</span>
+              </div>
+              <div v-else class="image-preview-wrap">
+                <img :src="autoDraft.imagePreview" alt="待识别的中文图片" />
+                <div class="image-overlay">
+                  <button @click="previewUrl = autoDraft.imagePreview; previewVisible = true"><el-icon><ZoomIn /></el-icon>放大</button>
+                  <button @click="triggerAutoFile"><el-icon><Refresh /></el-icon>重新上传</button>
+                </div>
+                <div class="image-file-name">{{ autoDraft.imageName }}</div>
+              </div>
+              <div v-if="autoDraft.imagePreview" class="recognize-row">
+                <button class="outline-action" :disabled="isAutoRecognizing" @click="recognizeAutoImage">
+                  <el-icon><MagicStick /></el-icon>{{ isAutoRecognizing ? '识别中…' : '识别中文文字' }}
+                </button>
+                <button class="text-action" @click="clearAutoImage"><el-icon><Close /></el-icon>移除</button>
+              </div>
+            </div>
+
+            <div class="field-heading">
+              <div><span class="heading-accent small"></span><h3>中文原文</h3><span class="muted">（可编辑）</span></div>
+              <el-icon v-if="autoDraft.imagePreview" class="field-hint" title="识别后可手动修正"><InfoFilled /></el-icon>
+            </div>
+            <el-input
+              v-model="autoDraft.text"
+              class="editor-input auto-editor-input"
+              type="textarea"
+              :rows="8"
+              maxlength="1000"
+              show-word-limit
+              resize="none"
+              placeholder="请输入中文段落，或上传图片识别中文…"
+            />
+
+            <div class="auto-requirements">
+              <div class="auto-requirements-title"><el-icon><InfoFilled /></el-icon><strong>翻译要求</strong><span>（自动应用）</span></div>
+              <div class="auto-requirements-grid">
+                <span><el-icon><Check /></el-icon>六级高分标准（14分档）</span>
+                <span><el-icon><Check /></el-icon>用词准确、自然、正式</span>
+                <span><el-icon><Check /></el-icon>句式多样（定语从句、非谓语等）</span>
+                <span><el-icon><Check /></el-icon>文化词意译、表达地道</span>
+              </div>
+            </div>
+
+            <button class="primary-action auto-primary-action" :disabled="isAutoTranslating || isAutoRecognizing" @click="generateAutoTranslation">
+              <span class="action-icon"><MagicStick /></span>{{ isAutoTranslating ? 'AI 翻译中…' : '生成英文翻译' }}
+            </button>
+            <p class="privacy-note"><el-icon><Check /></el-icon>内容仅用于本次翻译，并自动保存到学习记录</p>
+          </aside>
+
+          <section class="result-panel panel-card auto-result-panel">
+            <div class="result-heading auto-result-heading">
+              <div class="section-heading"><span class="heading-accent"></span><h2>翻译结果</h2></div>
+              <button v-if="autoResult" class="copy-all-button" @click="copyAutoAll"><el-icon><DocumentCopy /></el-icon>复制全文</button>
+            </div>
+
+            <div v-if="isAutoTranslating" class="loading-state">
+              <div class="loading-orbit"><el-icon><MagicStick /></el-icon></div>
+              <h3>AI 正在分析并翻译…</h3>
+              <p>正在提炼翻译难点，生成六级高分档英文参考译文</p>
+              <el-skeleton :rows="4" animated />
+            </div>
+
+            <div v-else-if="!autoResult" class="empty-result">
+              <div class="empty-art"><MagicStick /></div>
+              <h3>等待生成英文翻译</h3>
+              <p>输入中文或上传中文图片，AI 会先分析翻译难点，再生成英文参考译文。</p>
+              <div class="empty-tip"><el-icon><InfoFilled /></el-icon><span>固定采用大学英语六级高分档（14分档）翻译要求。</span></div>
+            </div>
+
+            <div v-else class="auto-result-content">
+              <section class="auto-result-card auto-analysis-card">
+                <div class="auto-card-title"><el-icon><Document /></el-icon><strong>翻译难点分析</strong><button class="copy-inline-button" @click="copyAutoAnalysis"><el-icon><DocumentCopy /></el-icon>复制</button></div>
+                <ul v-if="autoResult.analysis?.length" class="auto-analysis-list">
+                  <li v-for="(point, index) in autoResult.analysis" :key="`auto-analysis-${index}`">{{ point }}</li>
+                </ul>
+                <p v-else class="auto-empty-copy">本次未返回单独的难点说明，请结合英文参考译文学习。</p>
+              </section>
+              <section class="auto-result-card auto-translation-card">
+                <div class="auto-card-title"><el-icon><DocumentCopy /></el-icon><strong>英文参考译文</strong><button class="copy-inline-button" @click="copyAutoTranslation"><el-icon><DocumentCopy /></el-icon>复制</button></div>
+                <p class="auto-translation-text">{{ autoResult.translation }}</p>
+              </section>
+              <div class="auto-score-note"><el-icon><InfoFilled /></el-icon><span>以上译文遵循大学英语六级翻译高分标准（14分档），供学习参考。</span></div>
+            </div>
+          </section>
+        </div>
+      </template>
+
+      <template v-else-if="activeView !== 'records'">
         <section class="page-hero">
           <div class="hero-heading">
             <div class="hero-icon"><el-icon><component :is="isEssay ? EditPen : Document" /></el-icon></div>
@@ -735,10 +1201,10 @@ onMounted(() => {
                 <tbody>
                   <tr v-for="(record, index) in recordItems" :key="record.id">
                     <td>{{ String((recordPage - 1) * recordPageSize + index + 1).padStart(2, '0') }}</td>
-                    <td><span :class="['type-badge', record.type]"><el-icon><component :is="record.type === 'essay' ? EditPen : DocumentCopy" /></el-icon>{{ typeLabel(record.type) }}</span></td>
+                    <td><span :class="['type-badge', record.type, { auto: record.mode === 'auto' }]" ><el-icon><component :is="record.mode === 'auto' ? MagicStick : record.type === 'essay' ? EditPen : DocumentCopy" /></el-icon>{{ typeLabel(record.type, record.mode) }}</span></td>
                     <td class="title-cell"><strong>{{ record.title || '未命名练习' }}</strong><span>{{ (record.originalText || '').replace(/\s+/g, ' ').slice(0, 52) }}{{ (record.originalText || '').length > 52 ? '…' : '' }}</span></td>
-                    <td class="score-cell"><strong>{{ record.score }}</strong><span>/ 15</span></td>
-                    <td><span v-if="record.type === 'essay'" class="mode-badge">{{ modeLabel(record) }}</span><span v-else class="muted">—</span></td>
+                    <td class="score-cell"><template v-if="record.mode === 'auto'"><strong>—</strong></template><template v-else><strong>{{ record.score }}</strong><span>/ 15</span></template></td>
+                    <td><span v-if="record.mode === 'auto' || record.type === 'essay'" class="mode-badge">{{ modeLabel(record) }}</span><span v-else class="muted">—</span></td>
                     <td class="date-cell">{{ formatDate(record.createdAt) }}</td>
                     <td><div class="row-actions"><button class="table-action" @click="applyRecord(record)"><el-icon><View /></el-icon>查看</button><button class="table-action danger" @click="deleteRecord(record)"><el-icon><Delete /></el-icon>删除</button></div></td>
                   </tr>

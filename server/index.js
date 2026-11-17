@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import { searchEssayKnowledge, addEssayKnowledge } from './anythingllm.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -29,6 +30,13 @@ const PORT = Number(process.env.PORT || 3001)
 const API_KEY = process.env.DEEPSEEK_API_KEY || ''
 const API_BASE_URL = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/$/, '')
 const MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash'
+const AUTO_TRANSLATE_PROMPT = `你是一名大学英语六级翻译专家，请将用户提供的中文段落翻译成符合大学英语六级高分档（14分档）水平的英文。
+
+要求：用词准确、自然、正式，适当使用高级词汇；灵活运用定语从句、非谓语等多样句式，但不要刻意堆砌；句间衔接自然，逻辑清晰。
+
+遇到四字成语、古语等文化负载词时，优先采用准确、自然的意译方式。
+
+先简要分析翻译难点，再给出完整英文参考译文。忠实于原文，不随意增删信息。`
 const IS_VERCEL = process.env.VERCEL === '1' || process.env.VERCEL === 'true'
 // Vercel functions can only write to /tmp. The local development database
 // remains in data/; production can override this with DATABASE_DIR when using
@@ -51,6 +59,7 @@ db.exec(`
   PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL DEFAULT 'legacy',
     type TEXT NOT NULL CHECK (type IN ('translation', 'essay')),
     title TEXT NOT NULL DEFAULT '',
     original_text TEXT NOT NULL,
@@ -64,6 +73,14 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_records_type ON records(type);
   CREATE INDEX IF NOT EXISTS idx_records_created_at ON records(created_at);
 `)
+
+// Existing local databases were created before anonymous user isolation was
+// added. Add the column in place so records survive an upgrade.
+const recordColumns = db.prepare('PRAGMA table_info(records)').all()
+if (!recordColumns.some((column) => column.name === 'owner_id')) {
+  db.exec("ALTER TABLE records ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
+}
+db.exec('CREATE INDEX IF NOT EXISTS idx_records_owner ON records(owner_id)')
 
 class AppError extends Error {
   constructor(status, message, details = undefined) {
@@ -253,6 +270,27 @@ function normalizeText(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+function normalizeAutoTranslation(raw, originalText) {
+  const analysisValue = raw?.analysis ?? raw?.difficulties ?? raw?.keyPoints ?? raw?.points ?? []
+  const analysis = Array.isArray(analysisValue)
+    ? analysisValue
+      .map((item) => normalizeText(typeof item === 'string' ? item : item?.text ?? item?.point ?? item?.reason))
+      .filter(Boolean)
+    : String(analysisValue || '')
+      .split(/\r?\n|[；;]/)
+      .map((item) => item.replace(/^[-•·\d.、\s]+/, '').trim())
+      .filter(Boolean)
+  const translation = normalizeText(raw?.translation ?? raw?.referenceTranslation ?? raw?.english ?? raw?.translatedText ?? raw?.content)
+  return {
+    kind: 'auto-translation',
+    originalText,
+    analysis,
+    translation,
+    score: 0,
+    maxScore: 0,
+  }
+}
+
 function normalizeChanges(changes) {
   if (!Array.isArray(changes)) return []
   return changes.map((change) => ({
@@ -295,6 +333,21 @@ function normalizeGrade(raw, type) {
 }
 
 function ocrMessages(imageData, type, purpose = 'content') {
+  if (purpose === 'auto') {
+    return [
+      {
+        role: 'system',
+        content: '你是严谨的中文文字识别助手。只做 OCR，不翻译、不改写。请保留图片中的中文原文、标点、换行和段落结构。只输出 JSON。',
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '请识别图片中的完整中文段落，按原样输出 {"text":"识别出的完整中文"}。无法辨认的字符用 [无法辨认] 标记。' },
+          { type: 'image_url', image_url: { url: imageData } },
+        ],
+      },
+    ]
+  }
   if (purpose === 'prompt') {
     const task = type === 'essay' ? '作文题目或写作要求（可能是中文或英文）' : '中文翻译原题'
     return [
@@ -324,6 +377,19 @@ function ocrMessages(imageData, type, purpose = 'content') {
         { type: 'text', text: `请识别图片中的${task}，输出 {"text":"识别出的完整英文"}。无法辨认的字符用 [无法辨认] 标记。` },
         { type: 'image_url', image_url: { url: imageData } },
       ],
+    },
+  ]
+}
+
+function autoTranslateMessages(text) {
+  return [
+    {
+      role: 'system',
+      content: `${AUTO_TRANSLATE_PROMPT}\n\n请严格只输出 JSON，不要 Markdown 代码块，格式如下：{"analysis":["中文翻译难点分析"],"translation":"完整英文参考译文"}`,
+    },
+    {
+      role: 'user',
+      content: `请处理以下中文段落：\n\n${text}`,
     },
   ]
 }
@@ -387,13 +453,66 @@ function mapRecord(row) {
   }
 }
 
-function insertRecord({ type, title, originalText, recognizedText, prompt, mode, result }) {
+function normalizeOwnerId(value) {
+  const normalized = String(value || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._:-]/g, '')
+    .slice(0, 128)
+  return normalized || 'legacy'
+}
+
+function getOwnerId(request) {
+  return normalizeOwnerId(request.headers?.['x-user-id'])
+}
+
+let legacyRecordsClaimed = false
+function claimLegacyRecords(ownerId) {
+  if (!ownerId || ownerId === 'legacy' || legacyRecordsClaimed) return
+  const hasLegacy = db.prepare("SELECT 1 AS found FROM records WHERE owner_id = 'legacy' LIMIT 1").get()
+  if (!hasLegacy) {
+    legacyRecordsClaimed = true
+    return
+  }
+  const hasOwnerRecords = db.prepare('SELECT 1 AS found FROM records WHERE owner_id = ? LIMIT 1').get(ownerId)
+  if (!hasOwnerRecords) {
+    db.prepare("UPDATE records SET owner_id = ? WHERE owner_id = 'legacy'").run(ownerId)
+  }
+  legacyRecordsClaimed = true
+}
+
+function saveRecord({ ownerId, recordId, type, title, originalText, recognizedText, prompt, mode, result }) {
   const createdAt = new Date().toISOString()
+  const score = Number.isFinite(Number(result?.score)) ? Math.round(Number(result.score)) : 0
+  const normalizedRecordId = Number(recordId)
+  if (Number.isInteger(normalizedRecordId) && normalizedRecordId > 0) {
+    const existing = db.prepare('SELECT id FROM records WHERE id = ? AND owner_id = ?').get(normalizedRecordId, ownerId)
+    if (existing) {
+      db.prepare(`
+        UPDATE records
+        SET type = ?, title = ?, original_text = ?, recognized_text = ?, prompt = ?, mode = ?, result_json = ?, score = ?, created_at = ?
+        WHERE id = ? AND owner_id = ?
+      `).run(
+        type,
+        title || (type === 'translation' ? '翻译练习' : '作文练习'),
+        originalText,
+        recognizedText || '',
+        prompt || '',
+        mode || '',
+        JSON.stringify(result),
+        score,
+        createdAt,
+        normalizedRecordId,
+        ownerId,
+      )
+      return mapRecord(db.prepare('SELECT * FROM records WHERE id = ? AND owner_id = ?').get(normalizedRecordId, ownerId))
+    }
+  }
   const statement = db.prepare(`
-    INSERT INTO records (type, title, original_text, recognized_text, prompt, mode, result_json, score, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO records (owner_id, type, title, original_text, recognized_text, prompt, mode, result_json, score, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const outcome = statement.run(
+    ownerId,
     type,
     title || (type === 'translation' ? '翻译练习' : '作文练习'),
     originalText,
@@ -401,15 +520,15 @@ function insertRecord({ type, title, originalText, recognizedText, prompt, mode,
     prompt || '',
     mode || '',
     JSON.stringify(result),
-    result.score,
+    score,
     createdAt,
   )
-  return mapRecord(db.prepare('SELECT * FROM records WHERE id = ?').get(Number(outcome.lastInsertRowid)))
+  return mapRecord(db.prepare('SELECT * FROM records WHERE id = ? AND owner_id = ?').get(Number(outcome.lastInsertRowid), ownerId))
 }
 
-function buildRecordQuery(searchParams) {
-  const where = []
-  const params = []
+function buildRecordQuery(searchParams, ownerId) {
+  const where = ['owner_id = ?']
+  const params = [ownerId]
   const type = searchParams.get('type')
   const keyword = searchParams.get('keyword')
   const from = searchParams.get('from')
@@ -434,18 +553,18 @@ function buildRecordQuery(searchParams) {
   return { where: where.length ? `WHERE ${where.join(' AND ')}` : '', params }
 }
 
-function listRecords(searchParams) {
-  const { where, params } = buildRecordQuery(searchParams)
+function listRecords(searchParams, ownerId) {
+  const { where, params } = buildRecordQuery(searchParams, ownerId)
   const page = Math.max(1, Number(searchParams.get('page') || 1))
   const pageSize = Math.min(100, Math.max(1, Number(searchParams.get('pageSize') || 10)))
   const total = Number(db.prepare(`SELECT COUNT(*) AS count FROM records ${where}`).get(...params).count)
   const rows = db.prepare(`SELECT * FROM records ${where} ORDER BY datetime(created_at) DESC LIMIT ? OFFSET ?`)
     .all(...params, pageSize, (page - 1) * pageSize)
   const stats = {
-    total: Number(db.prepare('SELECT COUNT(*) AS count FROM records').get().count),
-    translation: Number(db.prepare("SELECT COUNT(*) AS count FROM records WHERE type = 'translation'").get().count),
-    essay: Number(db.prepare("SELECT COUNT(*) AS count FROM records WHERE type = 'essay'").get().count),
-    average: Number(db.prepare('SELECT COALESCE(AVG(score), 0) AS average FROM records').get().average),
+    total: Number(db.prepare('SELECT COUNT(*) AS count FROM records WHERE owner_id = ?').get(ownerId).count),
+    translation: Number(db.prepare("SELECT COUNT(*) AS count FROM records WHERE owner_id = ? AND type = 'translation'").get(ownerId).count),
+    essay: Number(db.prepare("SELECT COUNT(*) AS count FROM records WHERE owner_id = ? AND type = 'essay'").get(ownerId).count),
+    average: Number(db.prepare("SELECT COALESCE(AVG(CASE WHEN mode <> 'auto' THEN score END), 0) AS average FROM records WHERE owner_id = ?").get(ownerId).average),
   }
   return { items: rows.map(mapRecord), total, page, pageSize, stats }
 }
@@ -473,7 +592,7 @@ function getClientAddress(request) {
 }
 
 function rateLimitForPath(pathname) {
-  if (pathname === '/api/ocr' || pathname === '/api/grade') {
+  if (pathname === '/api/ocr' || pathname === '/api/translate' || pathname === '/api/grade') {
     return { name: 'ai', limit: AI_RATE_LIMIT }
   }
   if (pathname.startsWith('/api/')) return { name: 'api', limit: API_RATE_LIMIT }
@@ -565,13 +684,13 @@ function serveStatic(request, response, pathname) {
   return true
 }
 
-async function handleApi(request, response, url) {
+async function handleApi(request, response, url, ownerId) {
   const { pathname, searchParams } = url
   if (request.method === 'OPTIONS') {
     response.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-User-Id',
     })
     response.end()
     return true
@@ -579,7 +698,14 @@ async function handleApi(request, response, url) {
   if (!pathname.startsWith('/api/')) return false
 
   if (request.method === 'GET' && pathname === '/api/health') {
-    sendJson(response, 200, { ok: true, configured: Boolean(API_KEY), model: MODEL, database: DB_PATH })
+    sendJson(response, 200, {
+      ok: true,
+      configured: Boolean(API_KEY),
+      model: MODEL,
+      database: DB_PATH,
+      persistence: IS_VERCEL && !process.env.DATABASE_DIR ? 'ephemeral-vercel-tmp' : 'sqlite-file',
+      userIsolation: true,
+    })
     return true
   }
   if (request.method === 'POST' && pathname === '/api/ocr') {
@@ -587,9 +713,30 @@ async function handleApi(request, response, url) {
     const imageData = normalizeText(body.imageData)
     if (!imageData.startsWith('data:image/')) throw new AppError(400, '请先选择一张图片。')
     const type = body.type === 'essay' ? 'essay' : 'translation'
-    const purpose = body.purpose === 'prompt' ? 'prompt' : 'content'
+    const purpose = body.purpose === 'prompt' ? 'prompt' : body.purpose === 'auto' ? 'auto' : 'content'
     const raw = await callDeepSeek(ocrMessages(imageData, type, purpose), { temperature: 0.1, maxTokens: 6000 })
     sendJson(response, 200, { text: normalizeText(raw?.text ?? raw?.recognizedText ?? raw?.content), raw })
+    return true
+  }
+  if (request.method === 'POST' && pathname === '/api/translate') {
+    const body = await readBody(request)
+    const text = normalizeText(body.text)
+    if (!text) throw new AppError(400, '请输入或识别出需要自动翻译的中文内容。')
+    const raw = await callDeepSeek(autoTranslateMessages(text), { temperature: 0.25, maxTokens: 4500 })
+    const result = normalizeAutoTranslation(raw, text)
+    if (!result.translation) throw new AppError(502, 'AI 未返回可用的英文参考译文，请重试。')
+    const record = saveRecord({
+      ownerId,
+      recordId: body.recordId,
+      type: 'translation',
+      title: normalizeText(body.title) || text.split(/\r?\n/)[0].slice(0, 36),
+      originalText: text,
+      recognizedText: normalizeText(body.recognizedText) || text,
+      prompt: AUTO_TRANSLATE_PROMPT,
+      mode: 'auto',
+      result,
+    })
+    sendJson(response, 200, { result, record })
     return true
   }
   if (request.method === 'POST' && pathname === '/api/grade') {
@@ -599,14 +746,18 @@ async function handleApi(request, response, url) {
     if (!text) throw new AppError(400, '请输入或识别出需要批改的英文内容。')
     const prompt = normalizeText(body.prompt)
     const mode = type === 'essay' && body.mode === 'advanced' ? 'advanced' : type === 'essay' ? 'basic' : ''
-    const raw = await callDeepSeek(gradeMessages({ type, text, prompt, mode }), { temperature: mode === 'advanced' ? 0.35 : 0.15, maxTokens: 7000 })
+    const knowledge = type === 'essay' && mode === 'advanced' ? await searchEssayKnowledge(text) : ''
+    const messages = addEssayKnowledge(gradeMessages({ type, text, prompt, mode }), knowledge)
+    const raw = await callDeepSeek(messages, { temperature: mode === 'advanced' ? 0.35 : 0.15, maxTokens: 7000 })
     const result = normalizeGrade(raw, type)
     if (!prompt) {
       result.limitation = type === 'translation'
         ? '未提供中文翻译原题，当前评分主要依据英文表达、语法与连贯性，无法完整判断译意对应程度。'
         : '未提供作文题目或写作要求，当前评分主要依据语言质量与篇章结构，任务完成度判断会有局限。'
     }
-    const record = insertRecord({
+    const record = saveRecord({
+      ownerId,
+      recordId: body.recordId,
       type,
       title: normalizeText(body.title),
       originalText: text,
@@ -619,24 +770,25 @@ async function handleApi(request, response, url) {
     return true
   }
   if (request.method === 'GET' && pathname === '/api/records') {
-    sendJson(response, 200, listRecords(searchParams))
+    claimLegacyRecords(ownerId)
+    sendJson(response, 200, listRecords(searchParams, ownerId))
     return true
   }
   const idMatch = pathname.match(/^\/api\/records\/(\d+)$/)
   if (idMatch && request.method === 'GET') {
-    const row = db.prepare('SELECT * FROM records WHERE id = ?').get(Number(idMatch[1]))
+    const row = db.prepare('SELECT * FROM records WHERE id = ? AND owner_id = ?').get(Number(idMatch[1]), ownerId)
     if (!row) throw new AppError(404, '找不到这条学习记录。')
     sendJson(response, 200, { record: mapRecord(row) })
     return true
   }
   if (idMatch && request.method === 'DELETE') {
-    const outcome = db.prepare('DELETE FROM records WHERE id = ?').run(Number(idMatch[1]))
+    const outcome = db.prepare('DELETE FROM records WHERE id = ? AND owner_id = ?').run(Number(idMatch[1]), ownerId)
     if (!outcome.changes) throw new AppError(404, '找不到这条学习记录。')
     sendJson(response, 200, { ok: true })
     return true
   }
   if (request.method === 'DELETE' && pathname === '/api/records') {
-    db.prepare('DELETE FROM records').run()
+    db.prepare('DELETE FROM records WHERE owner_id = ?').run(ownerId)
     sendJson(response, 200, { ok: true })
     return true
   }
@@ -654,7 +806,7 @@ export async function requestHandler(request, response) {
         sendJson(response, 429, { error: '请求过于频繁，请稍后再试。', retryAfter: rateState.retryAfter })
         return
       }
-      await handleApi(request, response, url)
+      await handleApi(request, response, url, getOwnerId(request))
       return
     }
     if (request.method === 'GET' || request.method === 'HEAD') {
