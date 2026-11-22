@@ -1047,16 +1047,6 @@ onBeforeUnmount(() => {
               placeholder="请输入中文段落，或上传图片识别中文…"
             />
 
-            <div class="auto-requirements">
-              <div class="auto-requirements-title"><el-icon><InfoFilled /></el-icon><strong>翻译要求</strong><span>（自动应用）</span></div>
-              <div class="auto-requirements-grid">
-                <span><el-icon><Check /></el-icon>六级高分标准（14分档）</span>
-                <span><el-icon><Check /></el-icon>用词准确、自然、正式</span>
-                <span><el-icon><Check /></el-icon>句式多样（定语从句、非谓语等）</span>
-                <span><el-icon><Check /></el-icon>文化词意译、表达地道</span>
-              </div>
-            </div>
-
             <button class="primary-action auto-primary-action" :disabled="isAutoTranslating || isAutoRecognizing" @click="generateAutoTranslation">
               <span class="action-icon"><MagicStick /></span>{{ isAutoTranslating ? 'AI 翻译中…' : '生成英文翻译' }}
             </button>
