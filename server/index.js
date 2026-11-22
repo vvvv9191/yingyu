@@ -31,13 +31,19 @@ const PORT = Number(process.env.PORT || 3001)
 const API_KEY = process.env.DEEPSEEK_API_KEY || ''
 const API_BASE_URL = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/$/, '')
 const MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash'
-const AUTO_TRANSLATE_PROMPT = `你是一名大学英语六级翻译专家，请将用户提供的中文段落翻译成符合大学英语六级高分档（14分档）水平的英文。
+const AUTO_TRANSLATE_PROMPT = `你是一名大学英语六级翻译专家，请将用户提供的中文段落翻译成符合大学英语六级考试要求的英文。
 
-要求：用词准确、自然、正式，适当使用高级词汇；灵活运用定语从句、非谓语等多样句式，但不要刻意堆砌；句间衔接自然，逻辑清晰。
+翻译要求：
+1. 词汇简单：优先使用最常见、最基础、容易理解和记忆的英语单词，避免高级词汇、生僻词和复杂表达。
+2. 语法简单：优先使用简单句、常见时态和基础语法结构。只有在确有必要时才使用从句、非谓语等结构，不刻意追求句式多样性。
+3. 准确地道：确保语法、时态、词语搭配正确，符合英语的表达习惯和逻辑，避免中式英语及生硬的逐字翻译。
+4. 忠实原文：准确传达原文的全部信息，不随意增删内容或改变原意。
+5. 自然流畅：句子之间逻辑清晰、衔接自然，避免为了使用简单词汇而产生不自然的表达。
+6. 文化表达：遇到四字成语、古语等文化负载词时，优先采用简单、准确、自然的意译方式。
 
-遇到四字成语、古语等文化负载词时，优先采用准确、自然的意译方式。
+核心原则：在保证语法完全正确、意思准确、表达自然的前提下，始终选择最简单的词汇和语法。能用简单表达就不用复杂表达，不刻意使用高级词汇或复杂句式。
 
-先简要分析翻译难点，再给出完整英文参考译文。忠实于原文，不随意增删信息。`
+先简要分析翻译难点，再给出完整的英文参考译文。`
 const IS_VERCEL = process.env.VERCEL === '1' || process.env.VERCEL === 'true'
 // Vercel functions can only write to /tmp. The local development database
 // remains in data/; production can override this with DATABASE_DIR when using
