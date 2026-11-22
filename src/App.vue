@@ -1085,7 +1085,6 @@ onBeforeUnmount(() => {
                 <div class="auto-card-title"><el-icon><DocumentCopy /></el-icon><strong>英文参考译文</strong><button class="copy-inline-button" @click="copyAutoTranslation"><el-icon><DocumentCopy /></el-icon>复制</button></div>
                 <p class="auto-translation-text">{{ autoResult.translation }}</p>
               </section>
-              <div class="auto-score-note"><el-icon><InfoFilled /></el-icon><span>以上译文遵循大学英语六级翻译高分标准（14分档），供学习参考。</span></div>
             </div>
           </section>
         </div>
