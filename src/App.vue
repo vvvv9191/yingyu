@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import EssayWriter from './EssayWriter.vue'
+import TranslationReader from './TranslationReader.vue'
 import {
   ArrowDown,
   ArrowUp,
@@ -1081,10 +1082,7 @@ onBeforeUnmount(() => {
                 </ul>
                 <p v-else class="auto-empty-copy">本次未返回单独的难点说明，请结合英文参考译文学习。</p>
               </section>
-              <section class="auto-result-card auto-translation-card">
-                <div class="auto-card-title"><el-icon><DocumentCopy /></el-icon><strong>英文参考译文</strong><button class="copy-inline-button" @click="copyAutoTranslation"><el-icon><DocumentCopy /></el-icon>复制</button></div>
-                <p class="auto-translation-text">{{ autoResult.translation }}</p>
-              </section>
+              <TranslationReader :translation="autoResult.translation || ''" @copy="copyAutoTranslation" />
             </div>
           </section>
         </div>

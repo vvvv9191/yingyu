@@ -43,7 +43,7 @@ const AUTO_TRANSLATE_PROMPT = `你是一名大学英语六级翻译专家，请�
 
 核心原则：在保证语法完全正确、意思准确、表达自然的前提下，始终选择最简单的词汇和语法。能用简单表达就不用复杂表达，不刻意使用高级词汇或复杂句式。
 
-先简要分析翻译难点，再给出完整的英文参考译文。`
+先简要分析翻译难点，再给出完整的英文参考译文。英文译文保留原文的自然段顺序和边界，段落之间用空行分隔。`
 const IS_VERCEL = process.env.VERCEL === '1' || process.env.VERCEL === 'true'
 // Vercel functions can only write to /tmp. The local development database
 // remains in data/; production can override this with DATABASE_DIR when using
